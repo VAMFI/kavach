@@ -101,6 +101,12 @@ class TestCliAndMcp(unittest.TestCase):
             rt_data = json.loads(rt.stdout)
             self.assertIn("tls-http-surface-audit", rt_data["skill_summary"])
 
+            # Explain CLI
+            first_fp = rt_data["findings"][0]["fingerprint"]
+            exp_proc = _run_cli("explain", "--posture", str(curr_json), "--fingerprint", first_fp, "--json")
+            self.assertEqual(exp_proc.returncode, 0, exp_proc.stderr)
+            self.assertEqual(json.loads(exp_proc.stdout)["fingerprint"], first_fp)
+
             # Diff should exit 2 when --fail-on high triggers on new critical/high regressions
             d_fail = _run_cli(
                 "diff",
@@ -165,7 +171,7 @@ class TestCliAndMcp(unittest.TestCase):
             ]
             stdin_blob = "\n".join(json.dumps(r) for r in requests) + "\n"
 
-            # Default offline+repo mode: 7 tools (no kavach_audit_host)
+            # Default offline+repo mode: 10 tools (no kavach_audit_host)
             proc = subprocess.run(
                 [sys.executable, "-m", "kavach", "mcp"],
                 cwd=str(ROOT),
@@ -185,6 +191,9 @@ class TestCliAndMcp(unittest.TestCase):
                 {
                     "kavach_doctor",
                     "kavach_correlate",
+                    "kavach_list_findings",
+                    "kavach_explain",
+                    "kavach_verify",
                     "kavach_diff_baseline",
                     "kavach_skill_map",
                     "kavach_remediate_plan",
@@ -195,7 +204,52 @@ class TestCliAndMcp(unittest.TestCase):
             rem_payload = json.loads(lines[3]["result"]["content"][0]["text"])
             self.assertIn("plan", rem_payload)
 
-            # Opt-in live host mode: 8 tools (includes kavach_audit_host)
+            # Progressive disclosure MCP round-trip (summary default -> list -> explain)
+            prog_reqs = "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 10,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "kavach_correlate",
+                                "arguments": {"sarif_paths": [str(FIXTURES / "sample_trivy.sarif")]},
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 11,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "kavach_list_findings",
+                                "arguments": {"posture_path": str(posture_path), "min_severity": "high", "limit": 5},
+                            },
+                        }
+                    ),
+                ]
+            ) + "\n"
+            prog_proc = subprocess.run(
+                [sys.executable, "-m", "kavach", "mcp"],
+                cwd=str(ROOT),
+                env=env,
+                input=prog_reqs,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(prog_proc.returncode, 0, prog_proc.stderr)
+            prog_lines = [json.loads(line) for line in prog_proc.stdout.splitlines() if line.strip()]
+            corr_sum = json.loads(prog_lines[0]["result"]["content"][0]["text"])
+            self.assertIn("top_blockers", corr_sum)
+            self.assertNotIn("brief_markdown", corr_sum)
+            list_res = json.loads(prog_lines[1]["result"]["content"][0]["text"])
+            self.assertGreaterEqual(list_res["total_matched"], 1)
+
+            # Opt-in live host mode: 11 tools (includes kavach_audit_host)
             opt_in_req = "\n".join(
                 [
                     json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
@@ -214,13 +268,13 @@ class TestCliAndMcp(unittest.TestCase):
             self.assertEqual(proc_live.returncode, 0, proc_live.stderr)
             live_tools = {t["name"] for t in json.loads(proc_live.stdout)["result"]["tools"]}
             self.assertIn("kavach_audit_host", live_tools)
-            self.assertEqual(len(live_tools), 8)
+            self.assertEqual(len(live_tools), 11)
 
             # Manifest pinning check
             man_proc = _run_cli("mcp", "--print-manifest")
             self.assertEqual(man_proc.returncode, 0, man_proc.stderr)
             manifest = json.loads(man_proc.stdout)
-            self.assertEqual(manifest["tool_count"], 7)
+            self.assertEqual(manifest["tool_count"], 10)
             self.assertEqual(len(manifest["bundle_sha256"]), 64)
 
 

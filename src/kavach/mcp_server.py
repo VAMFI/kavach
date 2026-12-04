@@ -1,4 +1,4 @@
-"""Pure-stdlib read-only MCP JSON-RPC 2.0 stdio server with SHA-256 tool pinning."""
+"""Pure-stdlib read-only MCP JSON-RPC 2.0 stdio server with 3-level progressive disclosure and SHA-256 tool pinning."""
 
 from __future__ import annotations
 
@@ -12,27 +12,33 @@ from kavach import __version__
 from kavach.adapters import (
     parse_exposure_json,
     parse_lynis_report,
+    parse_ocsf_file,
     parse_sarif_file,
     parse_ss_output,
     parse_testssl_json,
 )
 from kavach.audit_agent import audit_agent_workspace
 from kavach.audit_host import collect_host_findings
-from kavach.brief import format_diff_brief, format_posture_brief
+from kavach.brief import format_diff_brief, format_finding_dossier, format_posture_brief, format_summary_dict
 from kavach.correlate import correlate_findings
 from kavach.diff import diff_posture_files
-from kavach.models import ExposureProfile, Finding
+from kavach.models import SEVERITY_RANK, ExposureProfile, Finding, normalize_severity
 from kavach.policy import evaluate_policy, format_policy_markdown, load_policy_file
 from kavach.redact import redact_obj
 from kavach.remediate import build_remediation_plan, format_remediation_markdown
 from kavach.runner import detect_tools
+from kavach.verify import find_finding_by_fingerprint, verify_finding_from_posture
+from kavach.vex import load_vex_file
 
 SUPPORTED_PROTOCOL_VERSION = "2024-11-05"
 
 BASE_TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "kavach_doctor",
-        "description": "Detect installed defensive OSS scanners (Trivy, Opengrep, Gitleaks, Checkov, Lynis, testssl.sh, CrowdSec, Falco, ss/nft) on the host.",
+        "description": (
+            "Read-only check of installed defensive OSS scanners (Trivy, Opengrep, Gitleaks, "
+            "Checkov, Lynis, testssl.sh, Prowler, Kubescape, ss/nft). Does not modify host state or install packages."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -41,24 +47,108 @@ BASE_TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "kavach_correlate",
-        "description": "Normalize and correlate SARIF, Lynis, testssl.sh, and socket exposure files into a redacted, exposure-aware Action Packet.",
+        "description": (
+            "Normalize, VEX-filter, redact, and correlate SARIF, OCSF (Prowler), Lynis, testssl.sh, "
+            "and socket exposure artifacts. Defaults to token-efficient `detail='summary'` (~150 tokens); "
+            "pass `detail='full'` for all findings. Read-only offline analysis only."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "sarif_paths": {"type": "array", "items": {"type": "string"}},
+                "ocsf_paths": {"type": "array", "items": {"type": "string"}},
+                "vex_paths": {"type": "array", "items": {"type": "string"}},
                 "lynis_paths": {"type": "array", "items": {"type": "string"}},
                 "testssl_paths": {"type": "array", "items": {"type": "string"}},
                 "exposure_json_path": {"type": "string"},
                 "exposure_ss_path": {"type": "string"},
                 "host": {"type": "string"},
+                "detail": {"type": "string", "enum": ["summary", "standard", "full"]},
+                "include_markdown": {"type": "boolean"},
                 "max_findings": {"type": "integer", "minimum": 1, "maximum": 100},
             },
             "additionalProperties": False,
         },
     },
     {
+        "name": "kavach_list_findings",
+        "description": (
+            "Level-2 progressive disclosure: list filtered, paginated findings from an existing posture.json "
+            "without loading full payloads. Read-only; requires an existing posture.json path."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "posture_path": {"type": "string"},
+                "min_severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"]},
+                "category": {
+                    "type": "string",
+                    "enum": [
+                        "host-hardening",
+                        "vuln-sbom",
+                        "iac",
+                        "sast",
+                        "secret",
+                        "tls-http",
+                        "runtime-defense",
+                        "exposure",
+                        "agent-mcp",
+                        "cloud-k8s",
+                    ],
+                },
+                "exposure_tier": {
+                    "type": "string",
+                    "enum": ["public-internet", "lan-vpn", "loopback-only", "unknown"],
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+            "required": ["posture_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kavach_explain",
+        "description": (
+            "Level-3 progressive disclosure: return the full infra-aware research contract (`observed`, "
+            "`expected`, `detected_infra`, `standards_refs`, `research_query`, `safety_gate`) for one finding "
+            "fingerprint from posture.json. Read-only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "posture_path": {"type": "string"},
+                "fingerprint": {"type": "string"},
+            },
+            "required": ["posture_path", "fingerprint"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kavach_verify",
+        "description": (
+            "Surgical <1s read-only re-check for one finding fingerprint using internal probes "
+            "(never executes shell commands from JSON). Host probes require `--allow-live-host-audit`; "
+            "workspace and web probes work by default."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "posture_path": {"type": "string"},
+                "fingerprint": {"type": "string"},
+                "target": {"type": "string"},
+                "url": {"type": "string"},
+            },
+            "required": ["posture_path", "fingerprint"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "kavach_diff_baseline",
-        "description": "Compare baseline vs current Kavach posture.json files to detect new regressions, escalations, and resolved items.",
+        "description": (
+            "Compare baseline vs current Kavach posture.json files to detect new regressions, "
+            "escalations, and resolved items. Read-only offline diff."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -71,7 +161,10 @@ BASE_TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "kavach_skill_map",
-        "description": "Group correlated posture findings by recommended /skill-foundry defensive skill and safety gate.",
+        "description": (
+            "Group correlated posture findings by recommended /skill-foundry defensive skill and safety gate. "
+            "Read-only; does not execute skills."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -83,7 +176,10 @@ BASE_TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "kavach_remediate_plan",
-        "description": "Generate a lockout-safe, human-approved remediation runbook from an existing Kavach posture.json.",
+        "description": (
+            "Generate a lockout-safe, human-approved remediation runbook from an existing posture.json. "
+            "Never modifies host or repository files."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -95,11 +191,16 @@ BASE_TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "kavach_audit_agent",
-        "description": "Audit MCP JSON configs and AI skill/instruction markdown files in a local workspace for secrets, unpinned runners, and prompt-injection hazards.",
+        "description": (
+            "Read-only scan of MCP JSON configs and AI skill/instruction markdown files in a local workspace "
+            "for plaintext secrets, unpinned runners, and prompt-injection hazards. Defaults to `detail='summary'`."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {"type": "string"},
+                "detail": {"type": "string", "enum": ["summary", "standard", "full"]},
+                "include_markdown": {"type": "boolean"},
                 "max_findings": {"type": "integer", "minimum": 1, "maximum": 100},
             },
             "required": ["target"],
@@ -108,7 +209,10 @@ BASE_TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "kavach_policy_check",
-        "description": "Evaluate a Kavach posture.json against a declarative Policy-as-Code JSON file with time-bounded waivers.",
+        "description": (
+            "Evaluate a posture.json against a declarative Policy-as-Code JSON file with expiring waivers. "
+            "Read-only offline check."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -123,12 +227,17 @@ BASE_TOOLS_SPEC: list[dict[str, Any]] = [
 
 LIVE_HOST_AUDIT_TOOL_SPEC: dict[str, Any] = {
     "name": "kavach_audit_host",
-    "description": "Run strictly read-only Linux + conditional Proxmox VE host posture audit (enabled only with --allow-live-host-audit).",
+    "description": (
+        "Run strictly read-only Linux + conditional Proxmox VE host posture audit "
+        "(enabled only with --allow-live-host-audit; never modifies configs)."
+    ),
     "inputSchema": {
         "type": "object",
         "properties": {
             "host": {"type": "string"},
             "include_udp": {"type": "boolean"},
+            "detail": {"type": "string", "enum": ["summary", "standard", "full"]},
+            "include_markdown": {"type": "boolean"},
             "max_findings": {"type": "integer", "minimum": 1, "maximum": 100},
         },
         "additionalProperties": False,
@@ -162,6 +271,60 @@ def compute_tools_manifest(allow_live_host_audit: bool = False) -> dict[str, Any
     }
 
 
+def _load_json_dict(path_str: str, hint: str) -> dict[str, Any]:
+    p = Path(path_str)
+    if not p.is_file():
+        raise FileNotFoundError(f"File not found: '{path_str}'. {hint}")
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in '{path_str}': {exc}. Verify file path and format.") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in '{path_str}'.")
+    return data
+
+
+def _format_progressive_report(
+    report: Any,
+    detail: str = "summary",
+    include_markdown: bool = False,
+    max_findings: int = 20,
+) -> dict[str, Any]:
+    mode = (detail or "summary").strip().lower()
+    if mode == "summary":
+        payload = format_summary_dict(report, max_blockers=min(5, max_findings))
+    elif mode == "standard":
+        payload = {
+            **format_summary_dict(report, max_blockers=min(10, max_findings)),
+            "findings": [
+                {
+                    "fingerprint": f.fingerprint,
+                    "severity": f.effective_severity,
+                    "exposure_tier": f.exposure_tier,
+                    "detected_infra": f.detected_infra,
+                    "rule": f"{f.tool}/{f.rule_id}",
+                    "artifact": f.artifact,
+                    "observed": f.observed or f.message,
+                    "expected": f.expected,
+                    "recommended_skill": f.recommended_skill,
+                    "safety_gate": f.safety_gate,
+                }
+                for f in report.findings[:max_findings]
+            ],
+        }
+    else:
+        payload = {
+            "posture_score": report.posture_score,
+            "grade": report.grade,
+            "counts": report.counts,
+            "skill_summary": report.skill_summary,
+            "findings": [f.to_dict() for f in report.findings[:max_findings]],
+        }
+    if include_markdown:
+        payload["brief_markdown"] = format_posture_brief(report, max_findings=max_findings)
+    return payload
+
+
 def _tool_doctor(_args: dict[str, Any]) -> dict[str, Any]:
     tools = detect_tools()
     installed = [t["name"] for t in tools if t["installed"]]
@@ -175,15 +338,20 @@ def _tool_doctor(_args: dict[str, Any]) -> dict[str, Any]:
 def _tool_correlate(args: dict[str, Any]) -> dict[str, Any]:
     findings: list[Finding] = []
     lynis_meta: dict[str, Any] = {}
+    vex_statements: list[dict[str, Any]] = []
 
     for sp in args.get("sarif_paths") or []:
         findings.extend(parse_sarif_file(sp))
+    for op in args.get("ocsf_paths") or []:
+        findings.extend(parse_ocsf_file(op))
     for lp in args.get("lynis_paths") or []:
         f_list, meta = parse_lynis_report(lp)
         findings.extend(f_list)
         lynis_meta.update(meta)
     for tp in args.get("testssl_paths") or []:
         findings.extend(parse_testssl_json(tp))
+    for vp in args.get("vex_paths") or []:
+        vex_statements.extend(load_vex_file(vp))
 
     exposure: ExposureProfile | None = None
     if args.get("exposure_json_path"):
@@ -193,16 +361,78 @@ def _tool_correlate(args: dict[str, Any]) -> dict[str, Any]:
         exposure = parse_ss_output(ss_text, host=str(args.get("host") or "localhost"))
 
     host = str(args.get("host") or (exposure.host if exposure else "") or lynis_meta.get("hostname") or "localhost")
-    report = correlate_findings(findings, exposure=exposure, host=host, metadata=lynis_meta)
-    max_f = int(args.get("max_findings") or 20)
-    brief = format_posture_brief(report, max_findings=max_f)
+    report = correlate_findings(
+        findings,
+        exposure=exposure,
+        host=host,
+        metadata=lynis_meta,
+        vex_statements=vex_statements,
+    )
+    return _format_progressive_report(
+        report,
+        detail=str(args.get("detail") or "summary"),
+        include_markdown=bool(args.get("include_markdown", False)),
+        max_findings=int(args.get("max_findings") or 20),
+    )
+
+
+def _tool_list_findings(args: dict[str, Any]) -> dict[str, Any]:
+    posture = _load_json_dict(args["posture_path"], "Run `kavach protect` or `kavach correlate` first.")
+    min_sev = normalize_severity(args.get("min_severity"), default="info")
+    min_rank = SEVERITY_RANK[min_sev]
+    cat_filter = str(args.get("category") or "").strip().lower()
+    exp_filter = str(args.get("exposure_tier") or "").strip().lower()
+    limit = max(1, min(50, int(args.get("limit") or 10)))
+    offset = max(0, int(args.get("offset") or 0))
+
+    matched: list[dict[str, Any]] = []
+    for item in posture.get("findings", []):
+        if not isinstance(item, dict):
+            continue
+        sev = normalize_severity(str(item.get("effective_severity") or "info"))
+        if SEVERITY_RANK[sev] < min_rank:
+            continue
+        if cat_filter and str(item.get("category") or "").lower() != cat_filter:
+            continue
+        if exp_filter and str(item.get("exposure_tier") or "").lower() != exp_filter:
+            continue
+        matched.append(
+            {
+                "fingerprint": item.get("fingerprint"),
+                "severity": sev,
+                "exposure_tier": item.get("exposure_tier"),
+                "category": item.get("category"),
+                "detected_infra": item.get("detected_infra", ""),
+                "rule": f"{item.get('tool')}/{item.get('rule_id')}",
+                "artifact": item.get("artifact"),
+                "recommended_skill": item.get("recommended_skill"),
+            }
+        )
+
+    page = matched[offset : offset + limit]
     return {
-        "brief_markdown": brief,
-        "posture_score": report.posture_score,
-        "grade": report.grade,
-        "counts": report.counts,
-        "skill_summary": report.skill_summary,
-        "findings": [f.to_dict() for f in report.findings[:max_f]],
+        "host": posture.get("host", "localhost"),
+        "total_matched": len(matched),
+        "offset": offset,
+        "limit": limit,
+        "has_more": (offset + limit) < len(matched),
+        "findings": page,
+        "hint": "Call `kavach_explain` with one `fingerprint` for full observed/expected/research details.",
+    }
+
+
+def _tool_explain(args: dict[str, Any]) -> dict[str, Any]:
+    posture = _load_json_dict(args["posture_path"], "Run `kavach protect` or `kavach correlate` first.")
+    fp = str(args["fingerprint"])
+    finding = find_finding_by_fingerprint(posture, fp)
+    if finding is None:
+        raise ValueError(
+            f"Fingerprint '{fp}' not found or ambiguous in '{args['posture_path']}'. "
+            "Call `kavach_list_findings` to see valid fingerprints."
+        )
+    return {
+        "finding": finding,
+        "dossier_markdown": format_finding_dossier(finding),
     }
 
 
@@ -215,7 +445,7 @@ def _tool_diff(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_skill_map(args: dict[str, Any]) -> dict[str, Any]:
-    raw = json.loads(Path(args["posture_path"]).read_text(encoding="utf-8"))
+    raw = _load_json_dict(args["posture_path"], "Run `kavach protect` or `kavach correlate` first.")
     grouped: dict[str, list[dict[str, Any]]] = {}
     for item in raw.get("findings", []):
         if not isinstance(item, dict):
@@ -234,7 +464,7 @@ def _tool_skill_map(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_remediate_plan(args: dict[str, Any]) -> dict[str, Any]:
-    raw = json.loads(Path(args["posture_path"]).read_text(encoding="utf-8"))
+    raw = _load_json_dict(args["posture_path"], "Run `kavach protect` or `kavach correlate` first.")
     plan = build_remediation_plan(raw)
     return {
         "brief_markdown": format_remediation_markdown(plan),
@@ -244,21 +474,20 @@ def _tool_remediate_plan(args: dict[str, Any]) -> dict[str, Any]:
 
 def _tool_audit_agent(args: dict[str, Any]) -> dict[str, Any]:
     target = Path(args["target"])
+    if not target.exists():
+        raise FileNotFoundError(f"Workspace path does not exist: '{args['target']}'. Pass a valid local directory.")
     findings, meta = audit_agent_workspace(target)
     report = correlate_findings(findings, host=target.name or "workspace", metadata=meta)
-    max_f = int(args.get("max_findings") or 20)
-    return {
-        "brief_markdown": format_posture_brief(report, max_findings=max_f),
-        "posture_score": report.posture_score,
-        "grade": report.grade,
-        "counts": report.counts,
-        "skill_summary": report.skill_summary,
-        "findings": [f.to_dict() for f in report.findings[:max_f]],
-    }
+    return _format_progressive_report(
+        report,
+        detail=str(args.get("detail") or "summary"),
+        include_markdown=bool(args.get("include_markdown", False)),
+        max_findings=int(args.get("max_findings") or 20),
+    )
 
 
 def _tool_policy_check(args: dict[str, Any]) -> dict[str, Any]:
-    posture = json.loads(Path(args["posture_path"]).read_text(encoding="utf-8"))
+    posture = _load_json_dict(args["posture_path"], "Run `kavach protect` or `kavach correlate` first.")
     policy = load_policy_file(args["policy_path"])
     verdict = evaluate_policy(posture, policy)
     return {
@@ -273,20 +502,33 @@ def _tool_audit_host(args: dict[str, Any]) -> dict[str, Any]:
         include_udp=bool(args.get("include_udp", False)),
     )
     report = correlate_findings(findings, exposure=exposure, host=exposure.host, metadata=meta)
-    max_f = int(args.get("max_findings") or 20)
-    return {
-        "brief_markdown": format_posture_brief(report, max_findings=max_f),
-        "posture_score": report.posture_score,
-        "grade": report.grade,
-        "counts": report.counts,
-        "skill_summary": report.skill_summary,
-        "findings": [f.to_dict() for f in report.findings[:max_f]],
-    }
+    return _format_progressive_report(
+        report,
+        detail=str(args.get("detail") or "summary"),
+        include_markdown=bool(args.get("include_markdown", False)),
+        max_findings=int(args.get("max_findings") or 20),
+    )
+
+
+def _make_verify_handler(allow_live_host_audit: bool) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        posture = _load_json_dict(args["posture_path"], "Run `kavach protect` or `kavach correlate` first.")
+        return verify_finding_from_posture(
+            posture,
+            str(args["fingerprint"]),
+            target_override=args.get("target"),
+            url_override=args.get("url"),
+            allow_host_probes=allow_live_host_audit,
+        )
+
+    return _handler
 
 
 _BASE_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "kavach_doctor": _tool_doctor,
     "kavach_correlate": _tool_correlate,
+    "kavach_list_findings": _tool_list_findings,
+    "kavach_explain": _tool_explain,
     "kavach_diff_baseline": _tool_diff,
     "kavach_skill_map": _tool_skill_map,
     "kavach_remediate_plan": _tool_remediate_plan,
@@ -333,6 +575,7 @@ def handle_jsonrpc_message(
         tool_name = str(params.get("name") or "")
         arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         handlers = dict(_BASE_HANDLERS)
+        handlers["kavach_verify"] = _make_verify_handler(allow_live_host_audit)
         if allow_live_host_audit:
             handlers["kavach_audit_host"] = _tool_audit_host
 
@@ -358,7 +601,7 @@ def handle_jsonrpc_message(
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "result": {
-                    "content": [{"type": "text", "text": f"Tool error: {exc}"}],
+                    "content": [{"type": "text", "text": f"Actionable error: {exc}"}],
                     "isError": True,
                 },
             }

@@ -1,0 +1,16 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://example.com/vex/sample-openvex",
+  "author": "Security Team",
+  "timestamp": "2026-12-03T00:00:00Z",
+  "version": 1,
+  "statements": [
+    {
+      "vulnerability": { "name": "CVE-2024-10001" },
+      "products": [{ "@id": "pkg:deb/debian/openssl@3.0.11" }],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "Vulnerable legacy engine path is compiled out in this container."
+    }
+  ]
+}

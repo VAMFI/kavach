@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import socket
@@ -10,6 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from kavach.infra import detect_host_infra
 from kavach.models import ExposureProfile, Finding
 from kavach.redact import redact_text
 from kavach.runner import capture_local_exposure
@@ -586,14 +588,29 @@ def collect_host_findings(
         if pct_bin:
             rc, list_out = _run_cmd([pct_bin, "list"])
             if rc == 0 and list_out:
+                vmids = [row.split()[0] for row in list_out.splitlines()[1:] if row.split() and row.split()[0].isdigit()]
                 pct_configs: dict[str, str] = {}
-                for row in list_out.splitlines()[1:]:
-                    cols = row.split()
-                    if cols and cols[0].isdigit():
-                        vmid = cols[0]
-                        c_rc, c_out = _run_cmd([pct_bin, "config", vmid])
-                        if c_rc == 0 and c_out:
-                            pct_configs[vmid] = c_out
+                if vmids:
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        futs = {vmid: pool.submit(_run_cmd, [pct_bin, "config", vmid]) for vmid in vmids}
+                        for vmid, fut in futs.items():
+                            c_rc, c_out = fut.result()
+                            if c_rc == 0 and c_out:
+                                pct_configs[vmid] = c_out
                 findings.extend(audit_pct_configs(pct_configs, host=resolved_host))
+
+    os_rel = ""
+    os_rel_p = Path("/etc/os-release")
+    if os_rel_p.is_file():
+        try:
+            os_rel = os_rel_p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    host_meta["host_infra"] = detect_host_infra(
+        os_release=os_rel,
+        proxmox_detected=bool(host_meta.get("proxmox_detected")),
+        firewall_summary=exposure.firewall_summary,
+        listening_processes=[e.process for e in exposure.entries if e.process],
+    )
 
     return findings, exposure, host_meta

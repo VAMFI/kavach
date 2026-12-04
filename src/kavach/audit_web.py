@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlparse
 
+from kavach.infra import detect_web_edge
 from kavach.models import ExposureEntry, ExposureProfile, Finding
 from kavach.redact import redact_text
 
@@ -359,8 +360,15 @@ def audit_web_url(
             break
 
     meta["http_status"] = status_code
+    edge_info = detect_web_edge(raw_headers) if raw_headers else {"edge": "unknown", "origin_may_be_masked": False, "hint": ""}
+    meta["detected_edge"] = edge_info
+    edge_name = str(edge_info.get("edge") or "unknown")
     if raw_headers:
         findings.extend(evaluate_http_headers(url, raw_headers, probe_origin=probe_origin))
+
+    for f in findings:
+        if not f.detected_infra:
+            f.detected_infra = edge_name
 
     exposure = ExposureProfile(
         host=redact_text(host),

@@ -183,6 +183,17 @@ def parse_sarif_data(payload: dict[str, Any], source_hint: str = "") -> list[Fin
                     line=line_num,
                     remediation_hint=remediation_hint,
                     tags=sorted(set(tags)),
+                    detected_infra=redact_text(str(kavach_props.get("detected_infra") or "")),
+                    observed=redact_text(str(kavach_props.get("observed") or "")),
+                    expected=redact_text(str(kavach_props.get("expected") or "")),
+                    standards_refs=[redact_text(str(r)) for r in (kavach_props.get("standards_refs") or [])],
+                    research_query=redact_text(str(kavach_props.get("research_query") or "")),
+                    verify_target={
+                        str(k): str(v)
+                        for k, v in (kavach_props.get("verify_target") or {}).items()
+                    }
+                    if isinstance(kavach_props.get("verify_target"), dict)
+                    else {},
                 )
             )
     return findings

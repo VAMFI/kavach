@@ -48,6 +48,7 @@ class TestFixgenAndProtect(unittest.TestCase):
                 category="tls-http",
                 raw_severity="medium",
                 artifact="https://example.com",
+                detected_infra="nginx",
             ),
         ]
         posture = correlate_findings(findings, host="srv-01").to_dict()
@@ -58,7 +59,7 @@ class TestFixgenAndProtect(unittest.TestCase):
             names = {Path(item["file"]).name for item in emitted}
             self.assertEqual(
                 names,
-                {"00-kavach-sshd.conf", "99-kavach-sysctl.conf", "kavach-edge-headers.conf"},
+                {"00-kavach-sshd.conf", "99-kavach-sysctl.conf", "kavach-nginx-headers.conf"},
             )
 
             mode = stat.S_IMODE(patch_dir.stat().st_mode)
@@ -89,6 +90,10 @@ class TestFixgenAndProtect(unittest.TestCase):
                     str(ROOT),
                     "--sarif",
                     str(FIXTURES / "sample_trivy.sarif"),
+                    "--ocsf",
+                    str(FIXTURES / "sample_prowler.ocsf.json"),
+                    "--vex",
+                    str(FIXTURES / "sample_openvex.json"),
                     "--policy",
                     str(ROOT / "examples" / "policy.strict.json"),
                     "--emit-patches",
@@ -102,9 +107,10 @@ class TestFixgenAndProtect(unittest.TestCase):
                 timeout=30,
                 check=False,
             )
-            # sample_trivy.sarif contains critical/high -> policy fails with exit code 2
+            # sample_trivy + sample_prowler contain critical/high -> policy fails with exit code 2
             self.assertEqual(proc.returncode, 2, proc.stderr)
             summary = json.loads(proc.stdout)
+            self.assertEqual(summary["vex_suppressed_count"], 1)
             self.assertFalse(summary["policy_passed"])
             self.assertTrue((out_dir / "posture.json").is_file())
             self.assertTrue((out_dir / "posture.sarif").is_file())

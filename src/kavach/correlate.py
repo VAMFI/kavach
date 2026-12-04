@@ -1,4 +1,4 @@
-"""Exposure-aware correlation, deduplication, skill routing, and posture scoring."""
+"""Exposure-aware correlation, VEX filtering, infra enrichment, and posture scoring."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from kavach.infra import enrich_finding_contract
 from kavach.models import (
     RANK_TO_SEVERITY,
     SEVERITY_RANK,
@@ -15,6 +16,7 @@ from kavach.models import (
     PostureReport,
 )
 from kavach.redact import redact_obj, redact_text
+from kavach.vex import apply_vex_filter
 
 _PORT_RE = re.compile(r":(\d{1,5})\b")
 
@@ -52,7 +54,7 @@ _CATEGORY_ROUTING: dict[str, tuple[str, str, str]] = {
     "tls-http": (
         "tls-http-surface-audit",
         "human-approval-lockout-safe",
-        "Re-run passive `testssl.sh` and `curl -sSI` against the public edge endpoint.",
+        "Re-run passive `kavach audit-web` or `testssl.sh` / `curl -sSI` against the public edge endpoint.",
     ),
     "runtime-defense": (
         "linux-runtime-defense-audit",
@@ -63,6 +65,11 @@ _CATEGORY_ROUTING: dict[str, tuple[str, str, str]] = {
         "agent-mcp-security-audit",
         "code-fix-and-reverify",
         "Re-run `kavach audit-agent --target <dir>` and verify MCP tool manifest hashes.",
+    ),
+    "cloud-k8s": (
+        "cloud-k8s-ocsf-posture",
+        "human-approval-lockout-safe",
+        "Re-run Prowler/Kubescape OCSF/SARIF scan and compare with `kavach diff`.",
     ),
 }
 
@@ -102,7 +109,9 @@ def _match_exposure_tier(finding: Finding, exposure: ExposureProfile) -> str:
     if finding.category == "tls-http":
         if any(ep in text_blob for ep in exposure.public_endpoints if ep):
             return "public-internet"
-        if exposure.public_endpoints or any(e.port in (80, 443, 8443) and e.exposure_tier == "public-internet" for e in exposure.entries):
+        if exposure.public_endpoints or any(
+            e.port in (80, 443, 8443) and e.exposure_tier == "public-internet" for e in exposure.entries
+        ):
             return "public-internet"
 
     if finding.category == "host-hardening":
@@ -151,15 +160,32 @@ def correlate_findings(
     exposure: ExposureProfile | None = None,
     host: str | None = None,
     metadata: dict[str, Any] | None = None,
+    vex_statements: list[dict[str, Any]] | None = None,
+    infra_context: dict[str, Any] | None = None,
 ) -> PostureReport:
-    """Redact, deduplicate, score exposure-aware risk, and route findings to skills."""
+    """Apply VEX, redact, deduplicate, enrich infra contracts, score risk, and route to skills."""
     profile = exposure or ExposureProfile(host=host or "localhost")
     resolved_host = redact_text(host or profile.host or "localhost")
+
+    active_input, vex_suppressed = apply_vex_filter(findings, vex_statements or [])
+    merged_meta = dict(metadata or {})
+    if vex_suppressed:
+        merged_meta["vex_suppressed"] = vex_suppressed
+    merged_meta["vex_suppressed_count"] = len(vex_suppressed)
+
+    combined_infra: dict[str, Any] = dict(infra_context or {})
+    if "host_infra" not in combined_infra:
+        if isinstance(merged_meta.get("host_infra"), dict):
+            combined_infra["host_infra"] = merged_meta["host_infra"]
+        elif isinstance(merged_meta.get("host_audit"), dict) and isinstance(
+            merged_meta["host_audit"].get("host_infra"), dict
+        ):
+            combined_infra["host_infra"] = merged_meta["host_audit"]["host_infra"]
 
     deduped: dict[str, Finding] = {}
     tools_seen: set[str] = set()
 
-    for item in findings:
+    for item in active_input:
         tools_seen.add(item.tool)
         tier = item.exposure_tier if item.exposure_tier != "unknown" else _match_exposure_tier(item, profile)
         eff_sev = _adjust_severity(item.raw_severity, item.category, tier)
@@ -185,7 +211,15 @@ def correlate_findings(
             remediation_hint=redact_text(item.remediation_hint),
             tags=sorted(set(redact_text(t) for t in item.tags if t)),
             sources=sorted(set(item.sources or [item.tool])),
+            detected_infra=redact_text(item.detected_infra),
+            observed=redact_text(item.observed),
+            expected=redact_text(item.expected),
+            standards_refs=[redact_text(r) for r in item.standards_refs],
+            research_query=redact_text(item.research_query),
+            verify_target=dict(item.verify_target),
         )
+        enrich_finding_contract(enriched, infra_context=combined_infra)
+
         fp = item.fingerprint or compute_fingerprint(enriched)
         enriched.fingerprint = fp
 
@@ -236,5 +270,5 @@ def correlate_findings(
         findings=ordered,
         exposure=profile,
         skill_summary=dict(sorted(skill_summary.items())),
-        metadata=redact_obj(metadata or {}),
+        metadata=redact_obj(merged_meta),
     )

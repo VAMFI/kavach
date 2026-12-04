@@ -25,23 +25,41 @@ jobs:
       - name: Run unit & integration suite
         run: PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-      - name: Smoke-test kavach protect, SARIF 2.1.0, and MCP manifest
+      - name: Run agent token/latency benchmark
+        run: PYTHONPATH=src python3 evals/benchmark.py
+
+      - name: Smoke-test kavach protect (SARIF + OCSF + VEX + explain + manifest)
         run: |
           TMPD="$(mktemp -d)"
           ./bin/kavach protect \
             --repo . \
             --sarif tests/fixtures/sample_trivy.sarif \
+            --ocsf tests/fixtures/sample_prowler.ocsf.json \
+            --vex tests/fixtures/sample_openvex.json \
             --lynis tests/fixtures/sample_lynis.dat \
             --testssl tests/fixtures/sample_testssl.json \
             --emit-patches \
             --out-dir "$TMPD/protect-out"
           python3 -c "import json, sys; s=json.load(open(sys.argv[1])); assert s['version']=='2.1.0'" "$TMPD/protect-out/posture.sarif"
-          ./bin/kavach mcp --print-manifest
+          FP="$(python3 -c "import json, sys; p=json.load(open(sys.argv[1])); print(p['findings'][0]['fingerprint'])" "$TMPD/protect-out/posture.json")"
+          ./bin/kavach explain --posture "$TMPD/protect-out/posture.json" --fingerprint "$FP" --json >/dev/null
+          ./bin/kavach mcp --print-manifest >/dev/null
 
       - name: Hygiene check (no private LAN IPs or local home paths)
         run: |
           if grep -rnE --exclude-dir=__pycache__ '(/root/|/Users/|192\.168\.|10\.[0-9]+\.|172\.(1[6-9]|2[0-9]|3[01])\.)' \
-            README.md AGENTS.md llms.txt LICENSE SECURITY.md CONTRIBUTING.md pyproject.toml examples/ bin/ docs/ src/ tests/; then
+            README.md AGENTS.md llms.txt CHANGELOG.md LICENSE SECURITY.md CONTRIBUTING.md pyproject.toml Dockerfile examples/ evals/ bin/ docs/ src/ tests/; then
             echo "Hygiene check failed: forbidden local path or private LAN IP found."
             exit 1
           fi
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build non-root defensive container image
+        run: |
+          docker build -t kavach-suite:ci .
+          docker run --rm kavach-suite:ci doctor --json

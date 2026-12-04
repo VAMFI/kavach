@@ -1,4 +1,4 @@
-"""Safe, non-destructive drop-in hardening patch generator for Kavach."""
+"""Infra-aware, non-destructive drop-in hardening patch generator for Kavach."""
 
 from __future__ import annotations
 
@@ -30,8 +30,34 @@ def _ensure_private_dir(path: Path) -> None:
         pass
 
 
-def generate_fix_patches(posture: dict[str, Any], out_dir: Path) -> list[dict[str, str]]:
-    """Emit reviewable drop-in hardening files into `out_dir` (never mutates `/etc/`)."""
+def _resolve_edge_format(posture: dict[str, Any], findings: list[dict[str, Any]], requested: str) -> str:
+    req = (requested or "auto").strip().lower()
+    if req != "auto":
+        return req
+    for f in findings:
+        if f.get("category") == "tls-http":
+            inf = str(f.get("detected_infra") or "").lower()
+            if "cloudflare" in inf:
+                return "cloudflare"
+            if "nginx" in inf:
+                return "nginx"
+            if "caddy" in inf:
+                return "caddy"
+    meta = posture.get("metadata") if isinstance(posture.get("metadata"), dict) else {}
+    for w in meta.get("web_audits") or []:
+        if isinstance(w, dict):
+            edge = str((w.get("detected_edge") or {}).get("edge") or "").lower()
+            if edge in ("cloudflare", "nginx", "caddy"):
+                return edge
+    return "unknown"
+
+
+def generate_fix_patches(
+    posture: dict[str, Any],
+    out_dir: Path,
+    edge_format: str = "auto",
+) -> list[dict[str, str]]:
+    """Emit reviewable infra-matched drop-in hardening files into `out_dir` (never mutates `/etc/`)."""
     _ensure_private_dir(out_dir)
     findings = [f for f in posture.get("findings", []) if isinstance(f, dict)]
     rule_ids = {str(f.get("rule_id") or "").upper() for f in findings}
@@ -91,39 +117,101 @@ def generate_fix_patches(posture: dict[str, Any], out_dir: Path) -> list[dict[st
             }
         )
 
-    # 3. Reverse proxy HTTP security headers snippet
+    # 3. Infra-matched Web Edge security headers snippet
     http_rules = {r for r in rule_ids if r.startswith("HTTP-MISSING-") or r.startswith("HTTP-BANNER-")}
-    if http_rules:
-        ngx = [
-            "# Kavach reverse-proxy security headers snippet (review CSP & HSTS domains before enforcing).",
-            "# Validate before reload: sudo nginx -t",
-            "",
-        ]
-        if "HTTP-BANNER-SERVER" in http_rules:
-            ngx.append("server_tokens off;")
-        if "HTTP-MISSING-HSTS" in http_rules:
-            ngx.append('add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;')
-        if "HTTP-MISSING-CSP" in http_rules:
-            ngx.append(
-                'add_header Content-Security-Policy-Report-Only "default-src \'self\'; frame-ancestors \'none\';" always;'
-            )
-        if "HTTP-MISSING-NOSNIFF" in http_rules:
-            ngx.append('add_header X-Content-Type-Options "nosniff" always;')
-        if "HTTP-MISSING-REFERRER-POLICY" in http_rules:
-            ngx.append('add_header Referrer-Policy "strict-origin-when-cross-origin" always;')
-        if "HTTP-MISSING-PERMISSIONS-POLICY" in http_rules:
-            ngx.append('add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;')
-        ngx.append("")
+    resolved_edge = _resolve_edge_format(posture, findings, edge_format)
+    skipped_edge_note = ""
 
-        p = out_dir / "kavach-edge-headers.conf"
-        p.write_text("\n".join(ngx), encoding="utf-8")
-        emitted.append(
-            {
-                "file": str(p),
-                "target": "/etc/nginx/snippets/kavach-edge-headers.conf",
-                "verify_cmd": "nginx -t",
-            }
-        )
+    if http_rules:
+        if resolved_edge == "cloudflare":
+            cf_lines = [
+                "# Cloudflare Pages / static edge `_headers` file (matched `detected_infra: cloudflare`).",
+                "# NOTE: Cloudflare edge headers can mask an origin proxy; verify origin TLS/headers separately if proxied.",
+                "/*",
+            ]
+            if "HTTP-MISSING-HSTS" in http_rules:
+                cf_lines.append("  Strict-Transport-Security: max-age=31536000; includeSubDomains")
+            if "HTTP-MISSING-CSP" in http_rules:
+                cf_lines.append("  Content-Security-Policy-Report-Only: default-src 'self'; frame-ancestors 'none';")
+            if "HTTP-MISSING-NOSNIFF" in http_rules:
+                cf_lines.append("  X-Content-Type-Options: nosniff")
+            if "HTTP-MISSING-REFERRER-POLICY" in http_rules:
+                cf_lines.append("  Referrer-Policy: strict-origin-when-cross-origin")
+            if "HTTP-MISSING-PERMISSIONS-POLICY" in http_rules:
+                cf_lines.append("  Permissions-Policy: geolocation=(), microphone=(), camera=()")
+            cf_lines.append("")
+            p = out_dir / "_headers"
+            p.write_text("\n".join(cf_lines), encoding="utf-8")
+            emitted.append(
+                {
+                    "file": str(p),
+                    "target": "<site-dist-or-public>/_headers (or Cloudflare Transform Rule)",
+                    "verify_cmd": "kavach verify --posture posture.json --fingerprint <fp>",
+                }
+            )
+        elif resolved_edge == "nginx":
+            ngx = [
+                "# Kavach Nginx security headers snippet (matched `detected_infra: nginx`).",
+                "# Validate before reload: sudo nginx -t",
+                "",
+            ]
+            if "HTTP-BANNER-SERVER" in http_rules:
+                ngx.append("server_tokens off;")
+            if "HTTP-MISSING-HSTS" in http_rules:
+                ngx.append('add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;')
+            if "HTTP-MISSING-CSP" in http_rules:
+                ngx.append(
+                    'add_header Content-Security-Policy-Report-Only "default-src \'self\'; frame-ancestors \'none\';" always;'
+                )
+            if "HTTP-MISSING-NOSNIFF" in http_rules:
+                ngx.append('add_header X-Content-Type-Options "nosniff" always;')
+            if "HTTP-MISSING-REFERRER-POLICY" in http_rules:
+                ngx.append('add_header Referrer-Policy "strict-origin-when-cross-origin" always;')
+            if "HTTP-MISSING-PERMISSIONS-POLICY" in http_rules:
+                ngx.append('add_header Permissions-Policy "geolocation=(), microphone=(), camera=()" always;')
+            ngx.append("")
+            p = out_dir / "kavach-nginx-headers.conf"
+            p.write_text("\n".join(ngx), encoding="utf-8")
+            emitted.append(
+                {
+                    "file": str(p),
+                    "target": "/etc/nginx/snippets/kavach-nginx-headers.conf",
+                    "verify_cmd": "nginx -t",
+                }
+            )
+        elif resolved_edge == "caddy":
+            cad = [
+                "# Kavach Caddy security headers snippet (matched `detected_infra: caddy`).",
+                "# Validate before reload: caddy validate",
+                "(kavach_security_headers) {",
+                "    header {",
+            ]
+            if "HTTP-MISSING-HSTS" in http_rules:
+                cad.append('        Strict-Transport-Security "max-age=31536000; includeSubDomains"')
+            if "HTTP-MISSING-CSP" in http_rules:
+                cad.append('        Content-Security-Policy-Report-Only "default-src \'self\'; frame-ancestors \'none\';"')
+            if "HTTP-MISSING-NOSNIFF" in http_rules:
+                cad.append('        X-Content-Type-Options "nosniff"')
+            if "HTTP-MISSING-REFERRER-POLICY" in http_rules:
+                cad.append('        Referrer-Policy "strict-origin-when-cross-origin"')
+            if "HTTP-MISSING-PERMISSIONS-POLICY" in http_rules:
+                cad.append('        Permissions-Policy "geolocation=(), microphone=(), camera=()"')
+            cad.extend(["    }", "}", ""])
+            p = out_dir / "Caddyfile.kavach-headers"
+            p.write_text("\n".join(cad), encoding="utf-8")
+            emitted.append(
+                {
+                    "file": str(p),
+                    "target": "/etc/caddy/Caddyfile.kavach-headers",
+                    "verify_cmd": "caddy validate",
+                }
+            )
+        elif resolved_edge != "none":
+            skipped_edge_note = (
+                "Web edge type is `unknown`; Kavach skipped guessing a proxy config file. "
+                "Use each finding's `research_query` and `expected` invariant via `kavach explain`, "
+                "or pass `--edge-format cloudflare|nginx|caddy` explicitly."
+            )
 
     host = redact_text(str(posture.get("host") or "localhost"))
     guide = [
@@ -133,13 +221,15 @@ def generate_fix_patches(posture: dict[str, Any], out_dir: Path) -> list[dict[st
         "",
         "## Mandatory Safety Protocol",
         "",
-        "1. **Review every line** of each generated file before copying.",
+        "1. **Review every line** of each generated file before applying.",
         "2. **Back up existing config** before applying.",
-        "3. **Validate syntax** (`sshd -t`, `nginx -t`, `nft -c -f`) before reloading any daemon.",
+        "3. **Validate syntax** (`sshd -t`, `nginx -t`, `caddy validate`, `nft -c -f`) before reloading any daemon.",
         "4. **Keep your current SSH session open**, arm an auto-rollback timer (`systemd-run --on-active=120s ...`), and verify a **second** login before disarming.",
-        "5. **Verify risk reduction:** re-run `kavach audit-host` / `kavach audit-web` and compare with `kavach diff`.",
+        "5. **Verify risk reduction:** run `kavach verify --posture posture.json --fingerprint <fp>` or `kavach diff`.",
         "",
     ]
+    if skipped_edge_note:
+        guide.extend([f"> **Note:** {skipped_edge_note}", ""])
     if emitted:
         guide.append("## Staged Files")
         guide.append("")
@@ -147,7 +237,7 @@ def generate_fix_patches(posture: dict[str, Any], out_dir: Path) -> list[dict[st
             guide.append(f"- `{Path(item['file']).name}` -> suggested target `{item['target']}` (`{item['verify_cmd']}`)")
         guide.append("")
     else:
-        guide.append("No SSH, sysctl, or HTTP header drop-in patches were required for the current findings.")
+        guide.append("No stack-matched drop-in patches were emitted for the current findings.")
         guide.append("")
 
     readme_p = out_dir / "README-APPLY-SAFELY.md"

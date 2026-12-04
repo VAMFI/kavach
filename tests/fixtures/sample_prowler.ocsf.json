@@ -1,0 +1,52 @@
+[
+  {
+    "class_uid": 2004,
+    "class_name": "DetectionFinding",
+    "severity": "High",
+    "severity_id": 4,
+    "status": "New",
+    "status_code": "FAIL",
+    "status_detail": "S3 Bucket example-public-assets allows public read access (0.0.0.0/0).",
+    "metadata": {
+      "event_code": "s3_bucket_public_access",
+      "product": { "name": "Prowler", "uid": "prowler" },
+      "version": "1.5.0"
+    },
+    "finding_info": {
+      "title": "S3 bucket publicly accessible",
+      "types": ["Software and Configuration Checks/AWS Security Best Practices"]
+    },
+    "resources": [
+      {
+        "uid": "arn:aws:s3:::example-public-assets",
+        "type": "AWS::S3::Bucket",
+        "cloud_partition": "aws",
+        "region": "us-east-1"
+      }
+    ],
+    "unmapped": {
+      "service_name": "s3",
+      "categories": ["internet-exposed"],
+      "remediation": {
+        "recommendation": {
+          "text": "Enable S3 Block Public Access on the bucket.",
+          "url": "https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html"
+        }
+      }
+    }
+  },
+  {
+    "class_uid": 2004,
+    "severity": "Informational",
+    "severity_id": 1,
+    "status_code": "PASS",
+    "status_detail": "IAM password policy requires minimum length 14.",
+    "metadata": {
+      "event_code": "iam_password_minimum_length",
+      "product": { "name": "Prowler", "uid": "prowler" }
+    },
+    "resources": [
+      { "uid": "arn:aws:iam::123456789012:root", "cloud_partition": "aws" }
+    ]
+  }
+]

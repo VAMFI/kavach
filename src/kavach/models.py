@@ -26,6 +26,7 @@ VALID_CATEGORIES = frozenset(
         "runtime-defense",
         "exposure",
         "agent-mcp",
+        "cloud-k8s",
     }
 )
 
@@ -106,7 +107,7 @@ class ExposureProfile:
 
 @dataclass(slots=True)
 class Finding:
-    """Normalized defensive security finding."""
+    """Normalized defensive security finding with infra-aware agent research contract."""
 
     tool: str
     rule_id: str
@@ -125,6 +126,12 @@ class Finding:
     tags: list[str] = field(default_factory=list)
     sources: list[str] = field(default_factory=list)
     fingerprint: str = ""
+    detected_infra: str = ""
+    observed: str = ""
+    expected: str = ""
+    standards_refs: list[str] = field(default_factory=list)
+    research_query: str = ""
+    verify_target: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.raw_severity = normalize_severity(self.raw_severity)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
@@ -14,6 +15,7 @@ from kavach import __version__
 from kavach.adapters import (
     parse_exposure_json,
     parse_lynis_report,
+    parse_ocsf_file,
     parse_sarif_file,
     parse_ss_output,
     parse_testssl_json,
@@ -21,7 +23,7 @@ from kavach.adapters import (
 from kavach.audit_agent import audit_agent_workspace
 from kavach.audit_host import collect_host_findings
 from kavach.audit_web import audit_web_url
-from kavach.brief import format_diff_brief, format_posture_brief
+from kavach.brief import format_diff_brief, format_finding_dossier, format_posture_brief
 from kavach.correlate import correlate_findings
 from kavach.diff import check_fail_threshold, diff_posture_files
 from kavach.fixgen import generate_fix_patches
@@ -32,6 +34,8 @@ from kavach.redact import redact_obj
 from kavach.remediate import build_remediation_plan, format_remediation_markdown
 from kavach.runner import capture_local_exposure, detect_tools, plan_local_scans, run_local_scan
 from kavach.sarif_export import report_to_sarif
+from kavach.verify import find_finding_by_fingerprint, verify_finding_from_posture
+from kavach.vex import load_vex_file
 
 
 def _ensure_private_dir(path: Path) -> None:
@@ -107,7 +111,14 @@ def _cmd_audit_host(args: argparse.Namespace) -> int:
 
 def _cmd_audit_web(args: argparse.Namespace) -> int:
     findings, exposure, meta = audit_web_url(args.url, timeout=args.timeout)
-    report = correlate_findings(findings, exposure=exposure, host=exposure.host, metadata=meta)
+    edge = (meta.get("detected_edge") or {}).get("edge") or "unknown"
+    report = correlate_findings(
+        findings,
+        exposure=exposure,
+        host=exposure.host,
+        metadata=meta,
+        infra_context={"default_web_edge": edge},
+    )
     _emit_report_outputs(report, args)
     return 0
 
@@ -123,15 +134,20 @@ def _cmd_audit_agent(args: argparse.Namespace) -> int:
 def _cmd_correlate(args: argparse.Namespace) -> int:
     findings: list[Finding] = []
     lynis_meta: dict[str, Any] = {}
+    vex_statements: list[dict[str, Any]] = []
 
     for path in args.sarif or []:
         findings.extend(parse_sarif_file(path))
+    for path in args.ocsf or []:
+        findings.extend(parse_ocsf_file(path, include_info=args.include_info))
     for path in args.lynis or []:
         f_list, meta = parse_lynis_report(path)
         findings.extend(f_list)
         lynis_meta.update(meta)
     for path in args.testssl or []:
         findings.extend(parse_testssl_json(path, include_info=args.include_info))
+    for path in args.vex or []:
+        vex_statements.extend(load_vex_file(path))
 
     exposure: ExposureProfile | None = None
     if args.exposure:
@@ -141,9 +157,52 @@ def _cmd_correlate(args: argparse.Namespace) -> int:
         exposure = parse_ss_output(ss_text, host=args.host or "localhost", include_udp=args.include_udp)
 
     host = args.host or (exposure.host if exposure else "") or lynis_meta.get("hostname") or "localhost"
-    report = correlate_findings(findings, exposure=exposure, host=host, metadata=lynis_meta)
+    report = correlate_findings(
+        findings,
+        exposure=exposure,
+        host=host,
+        metadata=lynis_meta,
+        vex_statements=vex_statements,
+    )
     _emit_report_outputs(report, args)
     return 0
+
+
+def _cmd_explain(args: argparse.Namespace) -> int:
+    posture = json.loads(Path(args.posture).read_text(encoding="utf-8"))
+    finding = find_finding_by_fingerprint(posture, args.fingerprint)
+    if finding is None:
+        print(f"ERROR: No unique finding matching '{args.fingerprint}' in {args.posture}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(redact_obj(finding), indent=2))
+    else:
+        sys.stdout.write(format_finding_dossier(finding))
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    posture = json.loads(Path(args.posture).read_text(encoding="utf-8"))
+    result = verify_finding_from_posture(
+        posture,
+        args.fingerprint,
+        target_override=args.target,
+        url_override=args.url,
+        allow_host_probes=True,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"[{result['status']}] {result.get('rule', result['fingerprint'])} "
+            f"({result.get('elapsed_ms', 0)} ms) — {result.get('observed', result.get('message', ''))}"
+        )
+    st = result.get("status")
+    if st == "RESOLVED":
+        return 0
+    if st == "STILL_OPEN":
+        return 2
+    return 3
 
 
 def _cmd_remediate_plan(args: argparse.Namespace) -> int:
@@ -152,7 +211,11 @@ def _cmd_remediate_plan(args: argparse.Namespace) -> int:
     md = format_remediation_markdown(plan)
 
     if args.emit_patches:
-        patches = generate_fix_patches(posture_data, Path(args.emit_patches))
+        patches = generate_fix_patches(
+            posture_data,
+            Path(args.emit_patches),
+            edge_format=args.edge_format,
+        )
         plan["emitted_patches"] = patches
 
     if args.json_out:
@@ -219,6 +282,15 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_external_scanner_job(job: dict[str, Any]) -> tuple[list[Finding], dict[str, Any]]:
+    proc = subprocess.run(job["cmd"], capture_output=True, text=True, timeout=300, check=False)
+    sarif_p = Path(job["sarif_path"])
+    parsed: list[Finding] = []
+    if sarif_p.is_file():
+        parsed = parse_sarif_file(sarif_p)
+    return parsed, {"tool": job["tool"], "returncode": proc.returncode, "findings": len(parsed)}
+
+
 def _cmd_protect(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     _ensure_private_dir(out_dir)
@@ -226,48 +298,73 @@ def _cmd_protect(args: argparse.Namespace) -> int:
     findings: list[Finding] = []
     exposure: ExposureProfile | None = None
     metadata: dict[str, Any] = {"modes": []}
+    vex_statements: list[dict[str, Any]] = []
+    web_edges: dict[str, str] = {}
 
-    if args.host:
-        metadata["modes"].append("host")
-        h_findings, h_exp, h_meta = collect_host_findings(host=args.host_name, include_udp=args.include_udp)
-        findings.extend(h_findings)
-        exposure = h_exp
-        metadata["host_audit"] = h_meta
+    for vp in args.vex or []:
+        vex_statements.extend(load_vex_file(vp))
 
-    if args.repo:
-        metadata["modes"].append("repo")
-        repo_path = Path(args.repo)
-        a_findings, a_meta = audit_agent_workspace(repo_path)
-        findings.extend(a_findings)
-        metadata["agent_audit"] = a_meta
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        host_fut = (
+            pool.submit(collect_host_findings, args.host_name, args.include_udp)
+            if args.host
+            else None
+        )
+        agent_fut = pool.submit(audit_agent_workspace, Path(args.repo)) if args.repo else None
 
-        ext_dir = out_dir / "external"
-        _ensure_private_dir(ext_dir)
-        ext_runs: list[dict[str, Any]] = []
-        for job in plan_local_scans(repo_path, ext_dir):
-            proc = subprocess.run(job["cmd"], capture_output=True, text=True, timeout=300, check=False)
-            sarif_p = Path(job["sarif_path"])
-            parsed_n = 0
-            if sarif_p.is_file():
-                parsed = parse_sarif_file(sarif_p)
-                findings.extend(parsed)
-                parsed_n = len(parsed)
-            ext_runs.append({"tool": job["tool"], "returncode": proc.returncode, "findings": parsed_n})
-        metadata["external_repo_scans"] = ext_runs
+        ext_futs = []
+        if args.repo:
+            ext_dir = out_dir / "external"
+            _ensure_private_dir(ext_dir)
+            for job in plan_local_scans(Path(args.repo), ext_dir):
+                ext_futs.append(pool.submit(_run_external_scanner_job, job))
 
-    for url in args.url or []:
-        if "web" not in metadata["modes"]:
-            metadata["modes"].append("web")
-        w_findings, w_exp, w_meta = audit_web_url(url, timeout=args.timeout)
-        findings.extend(w_findings)
-        metadata.setdefault("web_audits", []).append(w_meta)
-        if exposure is None:
-            exposure = w_exp
-        else:
-            exposure.public_endpoints = sorted(set(exposure.public_endpoints) | set(w_exp.public_endpoints))
+        web_futs = [
+            pool.submit(audit_web_url, url, args.timeout)
+            for url in (args.url or [])
+        ]
+
+        if host_fut is not None:
+            metadata["modes"].append("host")
+            h_findings, h_exp, h_meta = host_fut.result()
+            findings.extend(h_findings)
+            exposure = h_exp
+            metadata["host_audit"] = h_meta
+
+        if agent_fut is not None:
+            metadata["modes"].append("repo")
+            a_findings, a_meta = agent_fut.result()
+            findings.extend(a_findings)
+            metadata["agent_audit"] = a_meta
+
+        if ext_futs:
+            ext_runs: list[dict[str, Any]] = []
+            for fut in ext_futs:
+                parsed_f, run_info = fut.result()
+                findings.extend(parsed_f)
+                ext_runs.append(run_info)
+            metadata["external_repo_scans"] = ext_runs
+
+        for fut in web_futs:
+            if "web" not in metadata["modes"]:
+                metadata["modes"].append("web")
+            w_findings, w_exp, w_meta = fut.result()
+            findings.extend(w_findings)
+            metadata.setdefault("web_audits", []).append(w_meta)
+            edge_name = str((w_meta.get("detected_edge") or {}).get("edge") or "unknown")
+            if w_meta.get("url"):
+                web_edges[str(w_meta["url"])] = edge_name
+            if exposure is None:
+                exposure = w_exp
+            else:
+                exposure.public_endpoints = sorted(set(exposure.public_endpoints) | set(w_exp.public_endpoints))
 
     for sp in args.sarif or []:
         findings.extend(parse_sarif_file(sp))
+    for op in args.ocsf or []:
+        if "cloud-k8s" not in metadata["modes"]:
+            metadata["modes"].append("cloud-k8s")
+        findings.extend(parse_ocsf_file(op))
     for lp in args.lynis or []:
         f_list, l_meta = parse_lynis_report(lp)
         findings.extend(f_list)
@@ -276,7 +373,18 @@ def _cmd_protect(args: argparse.Namespace) -> int:
         findings.extend(parse_testssl_json(tp))
 
     host_label = args.host_name or (exposure.host if exposure else "") or "workspace"
-    report = correlate_findings(findings, exposure=exposure, host=host_label, metadata=metadata)
+    infra_ctx: dict[str, Any] = {"web_edges": web_edges}
+    if isinstance(metadata.get("host_audit"), dict) and isinstance(metadata["host_audit"].get("host_infra"), dict):
+        infra_ctx["host_infra"] = metadata["host_audit"]["host_infra"]
+
+    report = correlate_findings(
+        findings,
+        exposure=exposure,
+        host=host_label,
+        metadata=metadata,
+        vex_statements=vex_statements,
+        infra_context=infra_ctx,
+    )
     report_dict = report.to_dict()
 
     posture_path = out_dir / "posture.json"
@@ -295,6 +403,7 @@ def _cmd_protect(args: argparse.Namespace) -> int:
         "posture_score": report.posture_score,
         "grade": report.grade,
         "counts": report.counts,
+        "vex_suppressed_count": int(report.metadata.get("vex_suppressed_count", 0)),
         "tools_ingested": report.tools_ingested,
         "out_dir": str(out_dir.resolve()),
         "artifacts": {
@@ -306,7 +415,11 @@ def _cmd_protect(args: argparse.Namespace) -> int:
     }
 
     if args.emit_patches:
-        patches = generate_fix_patches(report_dict, out_dir / "patches")
+        patches = generate_fix_patches(
+            report_dict,
+            out_dir / "patches",
+            edge_format=args.edge_format,
+        )
         summary["patches_emitted"] = patches
 
     exit_code = 0
@@ -382,7 +495,7 @@ def _add_report_output_flags(parser: argparse.ArgumentParser, include_plan: bool
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kavach",
-        description="Agent-first defensive server security normalizer, native auditor, policy engine, and MCP server.",
+        description="Agent-first defensive server security normalizer, native auditor, OCSF/SARIF/VEX correlator, policy engine, and MCP server.",
     )
     parser.add_argument("--version", action="version", version=f"kavach {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -414,21 +527,43 @@ def build_parser() -> argparse.ArgumentParser:
     _add_report_output_flags(p_aagent, include_plan=True)
     p_aagent.set_defaults(func=_cmd_audit_agent)
 
-    p_corr = sub.add_parser("correlate", help="Normalize, redact, and correlate scanner outputs")
+    p_corr = sub.add_parser("correlate", help="Normalize, VEX-filter, redact, and correlate scanner outputs")
     p_corr.add_argument("--sarif", action="append", help="Path to SARIF 2.1.0 file (repeatable)")
+    p_corr.add_argument("--ocsf", action="append", help="Path to OCSF DetectionFinding JSON/JSONL file (repeatable)")
+    p_corr.add_argument("--vex", action="append", help="Path to OpenVEX / CycloneDX VEX file (repeatable)")
     p_corr.add_argument("--lynis", action="append", help="Path to lynis-report.dat (repeatable)")
     p_corr.add_argument("--testssl", action="append", help="Path to testssl.sh JSON file (repeatable)")
     p_corr.add_argument("--exposure", help="Path to structured exposure JSON")
     p_corr.add_argument("--exposure-ss", help="Path to captured `ss -tulnp` text output")
     p_corr.add_argument("--host", help="Target host label")
-    p_corr.add_argument("--include-info", action="store_true", help="Include INFO/OK testssl entries")
+    p_corr.add_argument("--include-info", action="store_true", help="Include INFO/OK entries")
     p_corr.add_argument("--include-udp", action="store_true", help="Include UDP UNCONN sockets when parsing --exposure-ss")
     _add_report_output_flags(p_corr, include_plan=True)
     p_corr.set_defaults(func=_cmd_correlate)
 
+    p_explain = sub.add_parser("explain", help="Level-3 progressive disclosure: show full research contract for one finding")
+    p_explain.add_argument("--posture", required=True, help="Path to posture.json")
+    p_explain.add_argument("--fingerprint", required=True, help="Finding fingerprint (exact or unique prefix)")
+    p_explain.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_explain.set_defaults(func=_cmd_explain)
+
+    p_verify = sub.add_parser("verify", help="Surgical <1s read-only re-check for one finding fingerprint")
+    p_verify.add_argument("--posture", required=True, help="Path to posture.json")
+    p_verify.add_argument("--fingerprint", required=True, help="Finding fingerprint (exact or unique prefix)")
+    p_verify.add_argument("--target", help="Workspace override for agent_workspace probes")
+    p_verify.add_argument("--url", help="URL override for web probes")
+    p_verify.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_verify.set_defaults(func=_cmd_verify)
+
     p_rem = sub.add_parser("remediate-plan", help="Generate lockout-safe human-approved remediation runbook")
     p_rem.add_argument("--posture", required=True, help="Path to posture.json")
-    p_rem.add_argument("--emit-patches", help="Directory to write non-destructive drop-in hardening snippets")
+    p_rem.add_argument("--emit-patches", help="Directory to write infra-matched drop-in hardening snippets")
+    p_rem.add_argument(
+        "--edge-format",
+        choices=["auto", "cloudflare", "nginx", "caddy", "none"],
+        default="auto",
+        help="Edge header template format (default: auto from detected_infra)",
+    )
     p_rem.add_argument("--json-out", help="Write remediation JSON to file")
     p_rem.add_argument("--md-out", help="Write remediation Markdown to file")
     p_rem.add_argument("--json", dest="json_stdout", action="store_true", help="Print remediation JSON to stdout")
@@ -442,7 +577,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pol.add_argument("--json", dest="json_stdout", action="store_true", help="Print verdict JSON to stdout")
     p_pol.set_defaults(func=_cmd_policy_check)
 
-    p_prot = sub.add_parser("protect", help="Unified orchestrator: audit host/repo/web + external tools + policy + patches")
+    p_prot = sub.add_parser("protect", help="Unified orchestrator: audit host/repo/web + OCSF/SARIF/VEX + policy + patches")
     p_prot.add_argument("--host", action="store_true", help="Include read-only local host & Proxmox audit")
     p_prot.add_argument("--host-name", help="Override host label")
     p_prot.add_argument("--include-udp", action="store_true", help="Include UDP UNCONN sockets")
@@ -450,12 +585,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_prot.add_argument("--url", action="append", help="Authorized URL for passive TLS/HTTP header check (repeatable)")
     p_prot.add_argument("--timeout", type=float, default=10.0, help="HTTP/TLS timeout seconds")
     p_prot.add_argument("--sarif", action="append", help="Additional SARIF 2.1.0 file (repeatable)")
+    p_prot.add_argument("--ocsf", action="append", help="Additional OCSF DetectionFinding JSON/JSONL file (repeatable)")
+    p_prot.add_argument("--vex", action="append", help="OpenVEX / CycloneDX VEX JSON file (repeatable)")
     p_prot.add_argument("--lynis", action="append", help="Additional lynis-report.dat (repeatable)")
     p_prot.add_argument("--testssl", action="append", help="Additional testssl.sh JSON (repeatable)")
     p_prot.add_argument("--policy", help="Policy-as-Code JSON file to enforce")
     p_prot.add_argument("--baseline", help="Baseline posture.json for drift diff")
     p_prot.add_argument("--fail-on", choices=["critical", "high", "medium", "low"], help="Exit 2 on drift >= threshold")
-    p_prot.add_argument("--emit-patches", action="store_true", help="Emit non-destructive drop-in hardening snippets")
+    p_prot.add_argument("--emit-patches", action="store_true", help="Emit infra-matched drop-in hardening snippets")
+    p_prot.add_argument(
+        "--edge-format",
+        choices=["auto", "cloudflare", "nginx", "caddy", "none"],
+        default="auto",
+        help="Edge header template format (default: auto from detected_infra)",
+    )
     p_prot.add_argument("--max-findings", type=int, default=20, help="Max findings in Action Packet")
     p_prot.add_argument("--out-dir", default=".kavach-out", help="Private (0700) output directory for artifacts")
     p_prot.set_defaults(func=_cmd_protect)
@@ -488,7 +631,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument(
         "--allow-live-host-audit",
         action="store_true",
-        help="Opt-in to expose kavach_audit_host tool (default: offline + repo checks only)",
+        help="Opt-in to expose kavach_audit_host and live host verify probes",
     )
     p_mcp.add_argument(
         "--print-manifest",

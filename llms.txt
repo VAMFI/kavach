@@ -1,32 +1,39 @@
 # Kavach
 
-> Agent-first, zero-dependency Python 3.11+ defensive server security auditor, OASIS SARIF 2.1.0 correlator, Policy-as-Code gate, baseline drift engine, and read-only MCP server (MIT, VAMFI Inc.).
+> Agent-first, zero-dependency Python 3.11+ defensive security graph, OASIS SARIF 2.1.0 & OCSF correlator, scoped OpenVEX/CycloneDX VEX filter, Policy-as-Code gate, and progressive-disclosure MCP server (MIT, VAMFI Inc.).
 
 ## Primary Entrypoints
-- [README.md](README.md): Plain-English overview, human quickstart, architecture, and CLI reference.
-- [AGENTS.md](AGENTS.md): Agent execution contract, safety gates, MCP manifest pinning, and skill routing rules.
-- [docs/harnesses.md](docs/harnesses.md): MCP, CI SARIF upload, and DefectDojo integration guide.
+- [README.md](README.md): Plain-English overview, quickstart, benchmark table, and CLI reference.
+- [AGENTS.md](AGENTS.md): Agent execution contract, 3-level progressive disclosure, safety gates, and 8-skill routing rules.
+- [docs/harnesses.md](docs/harnesses.md): MCP, Docker suite, CI SARIF upload, and v0.4.0 migration guide.
+- [CHANGELOG.md](CHANGELOG.md): Release history and MCP breaking default notes.
 - [examples/policy.strict.json](examples/policy.strict.json): Starter declarative Policy-as-Code budget & waiver file.
-- [SECURITY.md](SECURITY.md): Strictly defensive authorized-use policy and vulnerability disclosure.
-- [CONTRIBUTING.md](CONTRIBUTING.md): Adapter guidelines and zero-dependency rules.
+- [Dockerfile](Dockerfile): Non-root defensive container suite (`kavach`, pinned SHA-256 `trivy` + `gitleaks`, `testssl.sh`).
+- [evals/benchmark.py](evals/benchmark.py): Reproducible token-reduction, VEX noise-reduction, and verify latency benchmark.
+- [SECURITY.md](SECURITY.md) & [CONTRIBUTING.md](CONTRIBUTING.md): Defensive policy and contribution guidelines.
 - [bin/kavach](bin/kavach): Portable CLI launcher (`PYTHONPATH=src python3 -m kavach`).
 
 ## Core Source Modules (`src/kavach/`)
-- [cli.py](src/kavach/cli.py): Subcommands `protect`, `doctor`, `capture-exposure`, `audit-host`, `audit-web`, `audit-agent`, `policy-check`, `correlate`, `remediate-plan`, `diff`, `scan`, `skill-map`, `mcp`.
-- [audit_host.py](src/kavach/audit_host.py): Built-in zero-dep Linux (`sshd -T`, `sysctl`, `apt-get -s`, `auditctl -l`, UID-0/perms, patching, runtime tools) and conditional Proxmox VE (`pveproxy`, `pve-firewall`, `pct`) auditor.
-- [audit_web.py](src/kavach/audit_web.py): Built-in strictly passive TLS version/cert expiry and HTTP header/cookie/CORS auditor.
-- [audit_agent.py](src/kavach/audit_agent.py): Read-only MCP JSON config (`env` secrets, unpinned `npx`/`uvx`, cleartext HTTP) and AI skill/instruction markdown auditor.
+- [cli.py](src/kavach/cli.py): Subcommands `protect`, `explain`, `verify`, `audit-host`, `audit-web`, `audit-agent`, `policy-check`, `correlate`, `remediate-plan`, `diff`, `capture-exposure`, `doctor`, `scan`, `skill-map`, `mcp`.
+- [infra.py](src/kavach/infra.py): Passive web-edge & host infra fingerprinting plus `observed`/`expected`/`research_query`/`verify_target` contract enrichment.
+- [vex.py](src/kavach/vex.py): Scoped OpenVEX v0.2.0 and CycloneDX VEX `not_affected` filter matching CVE ID + product/PURL.
+- [verify.py](src/kavach/verify.py): Injection-safe surgical single-finding probe dispatcher (`RESOLVED` / `STILL_OPEN` / `UNVERIFIABLE`).
+- [audit_host.py](src/kavach/audit_host.py): Zero-dep Linux (`sshd -T`, `sysctl`, `apt-get -s`, `auditctl -l`, UID-0/perms) and parallelized Proxmox VE (`pveproxy`, `pve-firewall`, `pct`) auditor.
+- [audit_web.py](src/kavach/audit_web.py): Strictly passive TLS version/cert expiry and HTTP header/cookie/CORS + web-edge auditor.
+- [audit_agent.py](src/kavach/audit_agent.py): Read-only MCP JSON config and AI skill/instruction markdown auditor.
 - [policy.py](src/kavach/policy.py): Declarative Policy-as-Code evaluator with severity budgets, allowed ports, IPv6 parity enforcement, and expiring waivers.
-- [fixgen.py](src/kavach/fixgen.py): Non-destructive drop-in hardening snippet generator (`00-kavach-sshd.conf`, `99-kavach-sysctl.conf`, `kavach-edge-headers.conf`) into `0700` staging folders.
-- [correlate.py](src/kavach/correlate.py): SHA-256 deduplication, exposure-aware severity weighting, skill routing, and 0-100 posture scoring.
+- [fixgen.py](src/kavach/fixgen.py): Infra-matched non-destructive patch stager (`_headers`, `kavach-nginx-headers.conf`, `Caddyfile.kavach-headers`, `00-kavach-sshd.conf`, safe `99-kavach-sysctl.conf`).
+- [correlate.py](src/kavach/correlate.py): VEX filter, SHA-256 deduplication, exposure-aware severity weighting, infra enrichment, skill routing, and 0-100 posture scoring.
+- [brief.py](src/kavach/brief.py): Level-1 summary dict, Level-3 dossier, and Markdown Action Packet formatters.
 - [remediate.py](src/kavach/remediate.py): Lockout-safe, phased human-approval remediation runbook generator.
-- [diff.py](src/kavach/diff.py): Baseline drift comparison (`new`, `resolved`, `escalated`, `deescalated`) and `--fail-on` CI exit gate.
-- [sarif_export.py](src/kavach/sarif_export.py): OASIS SARIF 2.1.0 exporter (`partialFingerprints.kavach/v1`).
+- [diff.py](src/kavach/diff.py): Baseline drift comparison and `--fail-on` CI exit gate.
+- [sarif_export.py](src/kavach/sarif_export.py): OASIS SARIF 2.1.0 exporter (`partialFingerprints.kavach/v1` + infra contract properties).
 - [redact.py](src/kavach/redact.py): Deterministic credential, token, JWT, PEM key, and password-hash scrubber.
-- [mcp_server.py](src/kavach/mcp_server.py): Pure-stdlib JSON-RPC 2.0 stdio MCP server with SHA-256 `--print-manifest` tool pinning (`7` default tools; `8` with `--allow-live-host-audit`).
+- [mcp_server.py](src/kavach/mcp_server.py): Pure-stdlib progressive-disclosure stdio MCP server with SHA-256 `--print-manifest` tool pinning (`10` default tools; `11` with `--allow-live-host-audit`).
 
 ## Adapters (`src/kavach/adapters/`)
-- [sarif_native.py](src/kavach/adapters/sarif_native.py): Ingests SARIF 2.1.0 from Trivy, Opengrep, Semgrep, Gitleaks, Checkov, and Kavach itself.
-- [lynis.py](src/kavach/adapters/lynis.py): Parses `lynis-report.dat` warnings, suggestions, and metadata.
-- [testssl.py](src/kavach/adapters/testssl.py): Parses `testssl.sh --jsonfile` (flat array and nested `scanResult[]`).
-- [exposure.py](src/kavach/adapters/exposure.py): Parses `ss -tulnp` sockets (`[ipv6]%iface:port`, `*:port`, TCP/UDP) and `nft -j list ruleset` + `pve-firewall` context.
+- [ocsf.py](src/kavach/adapters/ocsf.py): Multi-cloud & K8s OCSF `DetectionFinding` (`class_uid: 2004`) parser (Prowler JSON/JSONL).
+- [sarif_native.py](src/kavach/adapters/sarif_native.py): SARIF 2.1.0 parser for Trivy, Opengrep, Semgrep, Gitleaks, Checkov, Kubescape, and Kavach round-trips.
+- [lynis.py](src/kavach/adapters/lynis.py): `lynis-report.dat` parser.
+- [testssl.py](src/kavach/adapters/testssl.py): `testssl.sh --jsonfile` parser.
+- [exposure.py](src/kavach/adapters/exposure.py): `ss -tulnp` + `nft -j` + `pve-firewall` exposure parser.
