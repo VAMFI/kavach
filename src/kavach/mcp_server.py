@@ -1,0 +1,319 @@
+"""Pure-stdlib read-only MCP JSON-RPC 2.0 stdio server for Kavach."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+from kavach import __version__
+from kavach.adapters import (
+    parse_exposure_json,
+    parse_lynis_report,
+    parse_sarif_file,
+    parse_ss_output,
+    parse_testssl_json,
+)
+from kavach.audit_host import collect_host_findings
+from kavach.brief import format_diff_brief, format_posture_brief
+from kavach.correlate import correlate_findings
+from kavach.diff import diff_posture_files
+from kavach.models import ExposureProfile, Finding
+from kavach.redact import redact_obj
+from kavach.remediate import build_remediation_plan, format_remediation_markdown
+from kavach.runner import detect_tools
+
+SUPPORTED_PROTOCOL_VERSION = "2024-11-05"
+
+BASE_TOOLS_SPEC: list[dict[str, Any]] = [
+    {
+        "name": "kavach_doctor",
+        "description": "Detect installed defensive OSS scanners (Trivy, Opengrep, Gitleaks, Checkov, Lynis, testssl.sh, CrowdSec, Falco, ss/nft) on the host.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kavach_correlate",
+        "description": "Normalize and correlate SARIF, Lynis, testssl.sh, and socket exposure files into a redacted, exposure-aware Action Packet.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sarif_paths": {"type": "array", "items": {"type": "string"}},
+                "lynis_paths": {"type": "array", "items": {"type": "string"}},
+                "testssl_paths": {"type": "array", "items": {"type": "string"}},
+                "exposure_json_path": {"type": "string"},
+                "exposure_ss_path": {"type": "string"},
+                "host": {"type": "string"},
+                "max_findings": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kavach_diff_baseline",
+        "description": "Compare baseline vs current Kavach posture.json files to detect new regressions, escalations, and resolved items.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "baseline_path": {"type": "string"},
+                "current_path": {"type": "string"},
+            },
+            "required": ["baseline_path", "current_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kavach_skill_map",
+        "description": "Group correlated posture findings by recommended /skill-foundry defensive skill and safety gate.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "posture_path": {"type": "string"},
+            },
+            "required": ["posture_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kavach_remediate_plan",
+        "description": "Generate a lockout-safe, human-approved remediation runbook from an existing Kavach posture.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "posture_path": {"type": "string"},
+            },
+            "required": ["posture_path"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+LIVE_HOST_AUDIT_TOOL_SPEC: dict[str, Any] = {
+    "name": "kavach_audit_host",
+    "description": "Run strictly read-only Linux + conditional Proxmox VE host posture audit (enabled only with --allow-live-host-audit).",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "host": {"type": "string"},
+            "include_udp": {"type": "boolean"},
+            "max_findings": {"type": "integer", "minimum": 1, "maximum": 100},
+        },
+        "additionalProperties": False,
+    },
+}
+
+
+def _tool_doctor(_args: dict[str, Any]) -> dict[str, Any]:
+    tools = detect_tools()
+    installed = [t["name"] for t in tools if t["installed"]]
+    return {
+        "installed_count": len(installed),
+        "installed_tools": installed,
+        "tools": tools,
+    }
+
+
+def _tool_correlate(args: dict[str, Any]) -> dict[str, Any]:
+    findings: list[Finding] = []
+    lynis_meta: dict[str, Any] = {}
+
+    for sp in args.get("sarif_paths") or []:
+        findings.extend(parse_sarif_file(sp))
+    for lp in args.get("lynis_paths") or []:
+        f_list, meta = parse_lynis_report(lp)
+        findings.extend(f_list)
+        lynis_meta.update(meta)
+    for tp in args.get("testssl_paths") or []:
+        findings.extend(parse_testssl_json(tp))
+
+    exposure: ExposureProfile | None = None
+    if args.get("exposure_json_path"):
+        exposure = parse_exposure_json(args["exposure_json_path"])
+    elif args.get("exposure_ss_path"):
+        ss_text = Path(args["exposure_ss_path"]).read_text(encoding="utf-8")
+        exposure = parse_ss_output(ss_text, host=str(args.get("host") or "localhost"))
+
+    host = str(args.get("host") or (exposure.host if exposure else "") or lynis_meta.get("hostname") or "localhost")
+    report = correlate_findings(findings, exposure=exposure, host=host, metadata=lynis_meta)
+    max_f = int(args.get("max_findings") or 20)
+    brief = format_posture_brief(report, max_findings=max_f)
+    return {
+        "brief_markdown": brief,
+        "posture_score": report.posture_score,
+        "grade": report.grade,
+        "counts": report.counts,
+        "skill_summary": report.skill_summary,
+        "findings": [f.to_dict() for f in report.findings[:max_f]],
+    }
+
+
+def _tool_diff(args: dict[str, Any]) -> dict[str, Any]:
+    diff = diff_posture_files(args["baseline_path"], args["current_path"])
+    return {
+        "brief_markdown": format_diff_brief(diff),
+        "diff": redact_obj(diff.to_dict()),
+    }
+
+
+def _tool_skill_map(args: dict[str, Any]) -> dict[str, Any]:
+    raw = json.loads(Path(args["posture_path"]).read_text(encoding="utf-8"))
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in raw.get("findings", []):
+        if not isinstance(item, dict):
+            continue
+        skill = str(item.get("recommended_skill") or "linux-server-security-audit")
+        grouped.setdefault(skill, []).append(
+            {
+                "fingerprint": item.get("fingerprint"),
+                "severity": item.get("effective_severity"),
+                "rule": f"{item.get('tool')}/{item.get('rule_id')}",
+                "artifact": item.get("artifact"),
+                "safety_gate": item.get("safety_gate"),
+            }
+        )
+    return {"host": raw.get("host", "localhost"), "skills": redact_obj(grouped)}
+
+
+def _tool_remediate_plan(args: dict[str, Any]) -> dict[str, Any]:
+    raw = json.loads(Path(args["posture_path"]).read_text(encoding="utf-8"))
+    plan = build_remediation_plan(raw)
+    return {
+        "brief_markdown": format_remediation_markdown(plan),
+        "plan": plan,
+    }
+
+
+def _tool_audit_host(args: dict[str, Any]) -> dict[str, Any]:
+    findings, exposure, meta = collect_host_findings(
+        host=args.get("host"),
+        include_udp=bool(args.get("include_udp", False)),
+    )
+    report = correlate_findings(findings, exposure=exposure, host=exposure.host, metadata=meta)
+    max_f = int(args.get("max_findings") or 20)
+    return {
+        "brief_markdown": format_posture_brief(report, max_findings=max_f),
+        "posture_score": report.posture_score,
+        "grade": report.grade,
+        "counts": report.counts,
+        "skill_summary": report.skill_summary,
+        "findings": [f.to_dict() for f in report.findings[:max_f]],
+    }
+
+
+_BASE_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    "kavach_doctor": _tool_doctor,
+    "kavach_correlate": _tool_correlate,
+    "kavach_diff_baseline": _tool_diff,
+    "kavach_skill_map": _tool_skill_map,
+    "kavach_remediate_plan": _tool_remediate_plan,
+}
+
+
+def get_tools_spec(allow_live_host_audit: bool = False) -> list[dict[str, Any]]:
+    """Return exposed MCP tool specs (offline-only by default)."""
+    tools = list(BASE_TOOLS_SPEC)
+    if allow_live_host_audit:
+        tools.append(LIVE_HOST_AUDIT_TOOL_SPEC)
+    return tools
+
+
+def handle_jsonrpc_message(
+    msg: dict[str, Any],
+    allow_live_host_audit: bool = False,
+) -> dict[str, Any] | None:
+    """Process one JSON-RPC 2.0 request/notification and return response dict or None."""
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if msg_id is None:
+        return None
+
+    if method == "initialize":
+        req_ver = str(params.get("protocolVersion") or SUPPORTED_PROTOCOL_VERSION)
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": req_ver,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "kavach", "version": __version__},
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+    if method == "tools/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"tools": get_tools_spec(allow_live_host_audit=allow_live_host_audit)},
+        }
+
+    if method == "tools/call":
+        tool_name = str(params.get("name") or "")
+        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        handlers = dict(_BASE_HANDLERS)
+        if allow_live_host_audit:
+            handlers["kavach_audit_host"] = _tool_audit_host
+
+        handler = handlers.get(tool_name)
+        if handler is None:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"},
+            }
+        try:
+            payload = redact_obj(handler(arguments))
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
+                    "isError": False,
+                },
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"Tool error: {exc}"}],
+                    "isError": True,
+                },
+            }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def run_mcp_stdio(allow_live_host_audit: bool = False) -> int:
+    """Serve newline-delimited JSON-RPC 2.0 MCP messages on stdin/stdout."""
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
+            sys.stdout.write(json.dumps(err) + "\n")
+            sys.stdout.flush()
+            continue
+
+        if not isinstance(req, dict):
+            continue
+        resp = handle_jsonrpc_message(req, allow_live_host_audit=allow_live_host_audit)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+    return 0

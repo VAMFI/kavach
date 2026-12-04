@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.kavach-out/
+*.sarif
+!tests/fixtures/*.sarif
+*.sarif.json
+posture.json
+agent-brief.md
+.DS_Store
+._*

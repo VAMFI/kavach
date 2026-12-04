@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Trivy",
+          "rules": [
+            {
+              "id": "CVE-2024-10001",
+              "shortDescription": { "text": "openssl buffer overflow in libcrypto" },
+              "help": { "text": "Upgrade libssl3 to patched distribution package." },
+              "properties": { "tags": ["vulnerability", "OS"], "security-severity": "9.1" }
+            },
+            {
+              "id": "DS002",
+              "shortDescription": { "text": "Dockerfile runs container as root user" },
+              "help": { "text": "Add a non-root USER directive." },
+              "properties": { "tags": ["misconfiguration", "dockerfile"], "security-severity": "7.2" }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "CVE-2024-10001",
+          "level": "error",
+          "message": { "text": "Package openssl 3.0.11 vulnerable; fixed in 3.0.14 (nginx edge)" },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "container/nginx/Dockerfile" },
+                "region": { "startLine": 1 }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "DS002",
+          "level": "warning",
+          "message": { "text": "Specify at least 1 USER command in Dockerfile for redis internal worker" },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "services/redis-worker/Dockerfile" },
+                "region": { "startLine": 12 }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

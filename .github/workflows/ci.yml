@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-hygiene:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit & integration suite
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+      - name: Smoke-test correlation & SARIF 2.1.0 output
+        run: |
+          TMPD="$(mktemp -d)"
+          ./bin/kavach correlate \
+            --sarif tests/fixtures/sample_trivy.sarif \
+            --sarif tests/fixtures/sample_opengrep.sarif \
+            --sarif tests/fixtures/sample_gitleaks.sarif \
+            --lynis tests/fixtures/sample_lynis.dat \
+            --testssl tests/fixtures/sample_testssl.json \
+            --exposure tests/fixtures/sample_exposure.json \
+            --json-out "$TMPD/posture.json" \
+            --sarif-out "$TMPD/posture.sarif" \
+            --md-out "$TMPD/brief.md" \
+            --plan-out "$TMPD/plan.md"
+          python3 -c "import json, sys; s=json.load(open(sys.argv[1])); assert s['version']=='2.1.0'" "$TMPD/posture.sarif"
+
+      - name: Hygiene check (no private LAN IPs or local home paths)
+        run: |
+          if grep -rnE --exclude-dir=__pycache__ '(/root/|/Users/|192\.168\.|10\.[0-9]+\.|172\.(1[6-9]|2[0-9]|3[01])\.)' \
+            README.md AGENTS.md llms.txt LICENSE SECURITY.md CONTRIBUTING.md pyproject.toml bin/ docs/ src/ tests/; then
+            echo "Hygiene check failed: forbidden local path or private LAN IP found."
+            exit 1
+          fi

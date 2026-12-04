@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Gitleaks",
+          "rules": [
+            {
+              "id": "generic-api-key",
+              "shortDescription": { "text": "Generic API Key detected in config" },
+              "help": { "text": "Rotate the credential and move secrets to runtime env/secret store." },
+              "properties": { "tags": ["secret"] }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "generic-api-key",
+          "level": "warning",
+          "message": { "text": "Credential leak detected in config/settings.env (redacted placeholder)" },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "config/settings.env" },
+                "region": { "startLine": 8 }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

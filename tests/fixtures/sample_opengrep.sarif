@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Opengrep",
+          "rules": [
+            {
+              "id": "python.lang.security.audit.subprocess-shell-true",
+              "shortDescription": { "text": "Avoid shell=True in subprocess calls" },
+              "help": { "text": "Pass argument list with shell=False." },
+              "properties": { "tags": ["sast", "cwe-78"], "security-severity": "7.5" }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "python.lang.security.audit.subprocess-shell-true",
+          "level": "error",
+          "message": { "text": "Detected subprocess.run(..., shell=True) on user-supplied path" },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "app/api/export.py" },
+                "region": { "startLine": 42 }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

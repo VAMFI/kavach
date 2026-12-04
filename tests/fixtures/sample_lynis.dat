@@ -1,0 +1,9 @@
+# Lynis sample report fixture
+lynis_version=3.1.4
+hostname=app-prod-01
+os_fullname=Debian GNU/Linux 12
+hardening_index=64
+warning[]=SSH-7408|PasswordAuthentication is enabled in sshd_config|/etc/ssh/sshd_config|Disable PasswordAuthentication after verifying key login|
+warning[]=FIRE-4512|No active host firewall rules detected|iptables/nftables|Enable nftables default-drop inbound policy|
+suggestion[]=KRNL-6000|Harden kernel sysctl parameters|kernel.dmesg_restrict=0|Set kernel.dmesg_restrict=1 in /etc/sysctl.d/|
+suggestion[]=BANN-7126|Add legal login banner to /etc/issue.net|/etc/issue.net|Configure standard authorized-use banner|

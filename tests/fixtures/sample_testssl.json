@@ -1,0 +1,30 @@
+{
+  "scanResult": [
+    {
+      "targetHost": "api.example.com",
+      "ip": "203.0.113.10",
+      "port": "443",
+      "protocols": [
+        {
+          "id": "TLS1_1",
+          "severity": "HIGH",
+          "finding": "TLS 1.1 offered by public gateway",
+          "hint": "Disable TLS 1.0 and 1.1; allow TLS 1.2+ only"
+        },
+        {
+          "id": "TLS1_3",
+          "severity": "OK",
+          "finding": "offered with final"
+        }
+      ],
+      "headerResponse": [
+        {
+          "id": "HSTS",
+          "severity": "MEDIUM",
+          "finding": "Strict-Transport-Security header is missing",
+          "hint": "Add Strict-Transport-Security max-age=31536000"
+        }
+      ]
+    }
+  ]
+}
