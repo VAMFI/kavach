@@ -1,7 +1,8 @@
-"""Pure-stdlib read-only MCP JSON-RPC 2.0 stdio server for Kavach."""
+"""Pure-stdlib read-only MCP JSON-RPC 2.0 stdio server with SHA-256 tool pinning."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -15,11 +16,13 @@ from kavach.adapters import (
     parse_ss_output,
     parse_testssl_json,
 )
+from kavach.audit_agent import audit_agent_workspace
 from kavach.audit_host import collect_host_findings
 from kavach.brief import format_diff_brief, format_posture_brief
 from kavach.correlate import correlate_findings
 from kavach.diff import diff_posture_files
 from kavach.models import ExposureProfile, Finding
+from kavach.policy import evaluate_policy, format_policy_markdown, load_policy_file
 from kavach.redact import redact_obj
 from kavach.remediate import build_remediation_plan, format_remediation_markdown
 from kavach.runner import detect_tools
@@ -90,6 +93,32 @@ BASE_TOOLS_SPEC: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "kavach_audit_agent",
+        "description": "Audit MCP JSON configs and AI skill/instruction markdown files in a local workspace for secrets, unpinned runners, and prompt-injection hazards.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "max_findings": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+            "required": ["target"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "kavach_policy_check",
+        "description": "Evaluate a Kavach posture.json against a declarative Policy-as-Code JSON file with time-bounded waivers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "posture_path": {"type": "string"},
+                "policy_path": {"type": "string"},
+            },
+            "required": ["posture_path", "policy_path"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 LIVE_HOST_AUDIT_TOOL_SPEC: dict[str, Any] = {
@@ -105,6 +134,32 @@ LIVE_HOST_AUDIT_TOOL_SPEC: dict[str, Any] = {
         "additionalProperties": False,
     },
 }
+
+
+def get_tools_spec(allow_live_host_audit: bool = False) -> list[dict[str, Any]]:
+    """Return exposed MCP tool specs (offline/repo-scoped by default)."""
+    tools = list(BASE_TOOLS_SPEC)
+    if allow_live_host_audit:
+        tools.append(LIVE_HOST_AUDIT_TOOL_SPEC)
+    return tools
+
+
+def compute_tools_manifest(allow_live_host_audit: bool = False) -> dict[str, Any]:
+    """Compute deterministic SHA-256 hashes of every exposed MCP tool definition for rug-pull detection."""
+    tools = get_tools_spec(allow_live_host_audit=allow_live_host_audit)
+    pinned: dict[str, str] = {}
+    for tool in tools:
+        canonical = json.dumps(tool, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        pinned[str(tool["name"])] = hashlib.sha256(canonical).hexdigest()
+    bundle = json.dumps(pinned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return {
+        "server": "kavach",
+        "version": __version__,
+        "allow_live_host_audit": allow_live_host_audit,
+        "tool_count": len(tools),
+        "bundle_sha256": hashlib.sha256(bundle).hexdigest(),
+        "tools_sha256": pinned,
+    }
 
 
 def _tool_doctor(_args: dict[str, Any]) -> dict[str, Any]:
@@ -187,6 +242,31 @@ def _tool_remediate_plan(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _tool_audit_agent(args: dict[str, Any]) -> dict[str, Any]:
+    target = Path(args["target"])
+    findings, meta = audit_agent_workspace(target)
+    report = correlate_findings(findings, host=target.name or "workspace", metadata=meta)
+    max_f = int(args.get("max_findings") or 20)
+    return {
+        "brief_markdown": format_posture_brief(report, max_findings=max_f),
+        "posture_score": report.posture_score,
+        "grade": report.grade,
+        "counts": report.counts,
+        "skill_summary": report.skill_summary,
+        "findings": [f.to_dict() for f in report.findings[:max_f]],
+    }
+
+
+def _tool_policy_check(args: dict[str, Any]) -> dict[str, Any]:
+    posture = json.loads(Path(args["posture_path"]).read_text(encoding="utf-8"))
+    policy = load_policy_file(args["policy_path"])
+    verdict = evaluate_policy(posture, policy)
+    return {
+        "brief_markdown": format_policy_markdown(verdict),
+        "verdict": verdict,
+    }
+
+
 def _tool_audit_host(args: dict[str, Any]) -> dict[str, Any]:
     findings, exposure, meta = collect_host_findings(
         host=args.get("host"),
@@ -210,15 +290,9 @@ _BASE_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "kavach_diff_baseline": _tool_diff,
     "kavach_skill_map": _tool_skill_map,
     "kavach_remediate_plan": _tool_remediate_plan,
+    "kavach_audit_agent": _tool_audit_agent,
+    "kavach_policy_check": _tool_policy_check,
 }
-
-
-def get_tools_spec(allow_live_host_audit: bool = False) -> list[dict[str, Any]]:
-    """Return exposed MCP tool specs (offline-only by default)."""
-    tools = list(BASE_TOOLS_SPEC)
-    if allow_live_host_audit:
-        tools.append(LIVE_HOST_AUDIT_TOOL_SPEC)
-    return tools
 
 
 def handle_jsonrpc_message(

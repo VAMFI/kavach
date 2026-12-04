@@ -1,0 +1,7 @@
+{
+  "min_posture_score": 70,
+  "max_critical": 0,
+  "max_high": 0,
+  "require_firewall_ipv6_parity": false,
+  "waivers": []
+}

@@ -5,47 +5,36 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![SARIF 2.1.0](https://img.shields.io/badge/SARIF-2.1.0-orange.svg)](https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/sarif-v2.1.0-os.html)
 
-**Agent-first, harness-agnostic defensive server security auditor, OASIS SARIF 2.1.0 correlator, baseline drift engine, and read-only MCP server — built with zero external runtime dependencies.**
-
-> **For humans:** One zero-dependency CLI to audit Linux/Proxmox hosts, passively check TLS & HTTP headers, correlate scanner outputs (`Trivy`, `Opengrep`, `Gitleaks`, `Checkov`, `Lynis`, `testssl.sh`), and generate lockout-safe remediation runbooks.
-> **For AI agents:** Machine-readable Action Packets, deterministic fingerprints, secret redaction, `/skill-foundry` skill routing, [`AGENTS.md`](./AGENTS.md), [`llms.txt`](./llms.txt), and a read-only stdio MCP server (`kavach mcp`).
+**Agent-first, harness-agnostic defensive server security auditor, SARIF 2.1.0 correlator, Policy-as-Code gate, and read-only MCP server — built with zero external runtime dependencies.**
 
 ---
 
-## Why Kavach Exists
+## What is Kavach? (In Plain English)
 
-1. **Fragmented tools:** `Trivy`, `Opengrep`, `Gitleaks`, and `Checkov` output SARIF 2.1.0; `Lynis` (`.dat`) and `testssl.sh` (custom JSON) do not; and bare servers often have zero scanners pre-installed.
-2. **Missing exposure context:** Raw scanners treat a `127.0.0.1` loopback container the same as a `0.0.0.0` internet-facing service behind `nftables` / `pve-firewall`.
-3. **Agent safety & context limits:** Dumping raw reports wastes tokens, leaks credentials into LLM context, and risks SSH/firewall self-lockouts during automated fixes.
+**Kavach** (Sanskrit for *armor / shield*) is a free, open-source safety layer for protecting backend servers and AI coding agents.
+
+Most security scanners are noisy and hard for AI assistants to use safely: every tool prints a different format, secrets can accidentally leak into chat context, and blind automated fixes can lock you out of SSH or your firewall. **Kavach solves this in four simple steps:**
+
+1. **Scan everything read-only:** Runs built-in zero-dependency checks on your Linux/Proxmox server, websites/TLS endpoints, and AI agent MCP/skill configs — and automatically plugs into top OSS scanners (`Trivy`, `Opengrep`, `Gitleaks`, `Checkov`, `Lynis`, `testssl.sh`) when installed.
+2. **Prioritize by real exposure:** Checks live sockets (`ss -tulnp`) and firewalls (`nftables`, `pve-firewall`, `ufw`) so public internet risks jump to the top while scrubbing any leaked secrets before an AI sees them.
+3. **Enforce Policy-as-Code:** Checks findings against declarative budgets and expiring waivers (`kavach policy-check`) plus baseline drift (`kavach diff --fail-on high`).
+4. **Stage lockout-safe fixes:** Emits non-destructive drop-in config patches (`00-kavach-sshd.conf`, `99-kavach-sysctl.conf`, `kavach-edge-headers.conf`) and human-approved runbooks with syntax checks and `120s` rollback timers — never mutating your server behind your back.
 
 ---
 
 ## 30-Second Quick Start
 
-**Prerequisites:** Python `>= 3.11` (standard library only — zero `pip` dependencies required).
+**Prerequisites:** Python `>= 3.11` (standard library only — zero `pip` packages required).
 
 ```bash
 git clone https://github.com/VAMFI/kavach.git
 cd kavach
 
-# 1. Run a zero-dependency read-only host audit (Linux + conditional Proxmox VE)
-./bin/kavach audit-host --json-out /tmp/host.json --sarif-out /tmp/host.sarif --plan-out /tmp/host-plan.md
+# One-command unified check (repo agent audit + external tools + policy + staged patches)
+./bin/kavach protect --repo . --policy ./examples/policy.strict.json --emit-patches --out-dir /tmp/kavach-out
 
-# 2. Run a strictly passive TLS & HTTP security header audit on an authorized URL
-./bin/kavach audit-web --url https://example.com --json-out /tmp/web.json --sarif-out /tmp/web.sarif
-
-# 3. Correlate scanner outputs with socket/firewall exposure -> Action Packet + SARIF 2.1.0
-./bin/kavach correlate \
-  --sarif tests/fixtures/sample_trivy.sarif \
-  --sarif tests/fixtures/sample_opengrep.sarif \
-  --sarif tests/fixtures/sample_gitleaks.sarif \
-  --lynis tests/fixtures/sample_lynis.dat \
-  --testssl tests/fixtures/sample_testssl.json \
-  --exposure tests/fixtures/sample_exposure.json \
-  --json-out /tmp/posture.json \
-  --sarif-out /tmp/posture.sarif \
-  --md-out /tmp/agent-brief.md \
-  --plan-out /tmp/remediate.md
+# Audit a Linux / Proxmox server + authorized HTTPS edge + repo together
+./bin/kavach protect --host --repo . --url https://example.com --policy ./examples/policy.strict.json --emit-patches --out-dir /tmp/kavach-out
 ```
 
 ### Example Output (Sanitized)
@@ -67,21 +56,23 @@ cd kavach
 ## How Kavach Works
 
 ```text
-  Built-in Zero-Dep Auditors                External OSS Scanners
-  ──────────────────────────                ──────────────────────
-  • kavach audit-host (sshd -T, nft -j,     • Trivy / Checkov (SARIF)
-    sysctl, perms, Proxmox pveproxy/pct)    • Opengrep / Gitleaks (SARIF)
-  • kavach audit-web (passive TLS + HTTP)   • Lynis (.dat) / testssl.sh (.json)
-                    │                                   │
-                    └───────────────┬───────────────────┘
-                                    ▼
-                        kavach correlate (redact + exposure-aware risk + skill route)
-                                    │
-          ┌─────────────────────────┼─────────────────────────┐
-          ▼                         ▼                         ▼
-   posture.sarif (2.1.0)     remediate-plan             kavach diff --fail-on high
-   & agent-brief.md          (backup + syntax +         (CI / cron regression gate)
-                              120s rollback guard)
+  Built-in Zero-Dep Auditors                    External OSS Scanners
+  ──────────────────────────                    ──────────────────────
+  • audit-host (sshd -T, nft -j, apt, auditctl, • Trivy / Checkov (SARIF)
+    sysctl, perms, Proxmox pveproxy/pct)        • Opengrep / Gitleaks (SARIF)
+  • audit-web (passive TLS + HTTP headers/CORS) • Lynis (.dat) / testssl.sh (.json)
+  • audit-agent (MCP configs + SKILL.md safety)
+                        │                                    │
+                        └───────────────┬────────────────────┘
+                                        ▼
+                       kavach protect / correlate
+                   (redact + exposure-aware risk + skill route)
+                                        │
+        ┌───────────────────┬───────────┴──────────┬──────────────────┐
+        ▼                   ▼                      ▼                  ▼
+  posture.sarif       policy-verdict         patches/           kavach diff
+  & agent-brief.md    (budgets + waivers)    (00-sshd, sysctl,  (regression gate)
+                                              edge headers)
 ```
 
 ---
@@ -90,30 +81,46 @@ cd kavach
 
 | Command | Purpose | Mutates Host? |
 | :--- | :--- | :--- |
-| `kavach doctor` | Detect installed defensive OSS scanners (`trivy`, `opengrep`, `gitleaks`, `lynis`, `testssl.sh`, `ss`, `nft`) | No (read-only) |
-| `kavach audit-host` | Zero-dep Linux & conditional Proxmox VE security audit + `nft -j` / `ss` exposure | No (read-only) |
+| `kavach protect` | Unified orchestrator: host + repo/agent + web + external SARIF + policy + staged patches | No (read-only) |
+| `kavach audit-host` | Zero-dep Linux & Proxmox VE security audit (`sshd -T`, `nft -j`, `apt-get -s`, `auditctl`, `sysctl`) | No (read-only) |
 | `kavach audit-web --url <URL>` | Strictly passive TLS version/expiry + OWASP security header/CORS/cookie check | No (passive) |
-| `kavach capture-exposure` | Capture `ss -tulnp` TCP LISTEN sockets + `nftables`/`pve-firewall` summary | No (read-only) |
-| `kavach correlate` | Deduplicate, redact, exposure-weight, and export SARIF 2.1.0 + Action Packet | No (offline) |
-| `kavach remediate-plan` | Generate phased runbook with backup, syntax check, and rollback timers | No (read-only) |
+| `kavach audit-agent --target <DIR>` | Audit MCP JSON configs & `SKILL.md`/`AGENTS.md` for secrets, unpinned runners, injection | No (read-only) |
+| `kavach policy-check` | Enforce Policy-as-Code severity budgets, allowed ports, IPv6 parity, and expiring waivers | No (offline) |
+| `kavach remediate-plan` | Generate phased runbook + optional `--emit-patches <DIR>` drop-in hardening snippets | No (read-only) |
+| `kavach correlate` | Normalize, redact, exposure-weight, and export OASIS SARIF 2.1.0 + Action Packet | No (offline) |
 | `kavach diff` | Compare baseline vs current `posture.json`; `--fail-on` exits `2` on regressions | No (offline) |
-| `kavach scan --target <DIR>` | Run installed local read-only scanners (`--dry-run` supported) and correlate | No (read-only) |
+| `kavach capture-exposure` | Capture `ss -tulnp` TCP `LISTEN` sockets + `nftables`/`pve-firewall` summary | No (read-only) |
+| `kavach doctor` | Detect installed defensive OSS scanners (`trivy`, `opengrep`, `gitleaks`, `lynis`, `testssl.sh`, etc.) | No (read-only) |
+| `kavach scan --target <DIR>` | Run installed local read-only OSS scanners (`--dry-run` supported) and correlate | No (read-only) |
 | `kavach skill-map` | Group findings by paired `/skill-foundry` `SKILL.md` and safety gate | No (offline) |
-| `kavach mcp` | Start JSON-RPC 2.0 stdio MCP server (offline tools default; `--allow-live-host-audit` opt-in) | No (read-only) |
+| `kavach mcp` | Start stdio MCP server (`7` default tools, `--print-manifest` SHA-256 pinning, `--allow-live-host-audit`) | No (read-only) |
+
+---
+
+## Paired `/skill-foundry` Defensive Skills (`7` Total)
+
+| Skill | Focus | Primary OSS Stack |
+| :--- | :--- | :--- |
+| `linux-server-security-audit` | Host hardening, `sshd -T`, `nftables`, Proxmox VE | `sshd`, `nft`, `lynis`, `oscap` |
+| `backend-vuln-sbom-scan` | Dependencies, containers, SBOMs, IaC | `trivy`, `syft`, `grype`, `vuls`, `checkov` |
+| `backend-sast-secrets-audit` | SAST & redacted secret hygiene | `opengrep` (LGPL-2.1), `gitleaks --redact` |
+| `tls-http-surface-audit` | Passive TLS, headers, cookies, CORS, edge diff | `testssl.sh`, `openssl`, `curl -sSI`, `kavach audit-web` |
+| `linux-runtime-defense-audit` | Runtime defense & FIM posture | `crowdsec`, `falco`, `wazuh-agent`, `aide`, `auditd` |
+| `agent-mcp-security-audit` | MCP config safety, SHA-256 tool pinning, prompt safety | `kavach audit-agent`, `kavach mcp --print-manifest` |
+| `policy-as-code-sarif-gates` | Policy budgets, expiring waivers, SARIF drift loops | `kavach policy-check`, `kavach diff`, OPA/Rego, DefectDojo |
 
 ---
 
 ## Documentation for Humans & AI Agents
 
-- **For AI Agents & Harnesses:** Read [`AGENTS.md`](./AGENTS.md) and [`llms.txt`](./llms.txt) for exact CLI/MCP contracts, redaction guarantees, and mandatory lockout-safe human gates.
+- **For AI Agents & Harnesses:** Read [`AGENTS.md`](./AGENTS.md) and [`llms.txt`](./llms.txt) for exact CLI/MCP contracts, SHA-256 tool pinning, and mandatory lockout-safe human gates.
 - **Cross-Harness MCP & CI Integration:** See [`docs/harnesses.md`](./docs/harnesses.md) for Antigravity, Claude Code, Codex CLI, Cursor, Gemini CLI, GitHub Code Scanning, and DefectDojo setup.
+- **Starter Strict Policy:** See [`examples/policy.strict.json`](./examples/policy.strict.json).
 - **Security Policy:** See [`SECURITY.md`](./SECURITY.md) — strictly defensive, authorized targets only, zero offensive modules.
 
 ---
 
 ## Verification & Contributing
-
-Run the full unit and integration test suite:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v

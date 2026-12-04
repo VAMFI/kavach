@@ -283,6 +283,69 @@ def audit_pct_configs(configs: dict[str, str], host: str = "localhost") -> list[
     return findings
 
 
+def audit_apt_upgrades(sim_output: str, host: str = "localhost") -> tuple[list[Finding], dict[str, int]]:
+    """Parse `apt-get -s upgrade` dry-run output for pending and security-tagged updates."""
+    inst_lines = [line.strip() for line in sim_output.splitlines() if line.strip().startswith("Inst ")]
+    total = len(inst_lines)
+    security = sum(1 for line in inst_lines if "security" in line.lower())
+    stats = {"apt_pending_total": total, "apt_pending_security": security}
+    findings: list[Finding] = []
+    resolved = redact_text(host)
+
+    if security > 0:
+        findings.append(
+            Finding(
+                tool="kavach-host",
+                rule_id="PATCH-PENDING-SECURITY",
+                title=f"{security} pending security-origin package upgrade(s)",
+                message=f"`apt-get -s upgrade` shows {security} security-tagged upgrade(s) ({total} total; depends on local apt cache freshness).",
+                category="host-hardening",
+                raw_severity="high",
+                artifact=f"host:{resolved}:apt",
+                remediation_hint="Run `apt-get update && apt-get upgrade` in a maintenance window and verify reboot needs.",
+                tags=["patching", "apt"],
+            )
+        )
+    elif total >= 25:
+        findings.append(
+            Finding(
+                tool="kavach-host",
+                rule_id="PATCH-PENDING-UPDATES",
+                title=f"{total} pending package upgrade(s) in apt cache",
+                message=f"`apt-get -s upgrade` shows {total} non-security package upgrade(s) pending.",
+                category="host-hardening",
+                raw_severity="low",
+                artifact=f"host:{resolved}:apt",
+                remediation_hint="Review pending upgrades and verify `apt-daily-upgrade.timer`.",
+                tags=["patching", "apt"],
+            )
+        )
+    return findings, stats
+
+
+def audit_auditctl_rules(output: str, returncode: int, host: str = "localhost") -> tuple[list[Finding], int]:
+    """Evaluate `auditctl -l` output only when returncode == 0 (skips gracefully if non-root)."""
+    if returncode != 0:
+        return [], -1
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines or any("no rules" in line.lower() for line in lines):
+        return [
+            Finding(
+                tool="kavach-host",
+                rule_id="RT-AUDITD-NO-RULES",
+                title="Linux auditd is active without active watch/syscall rules",
+                message="`auditctl -l` returned `No rules`.",
+                category="runtime-defense",
+                raw_severity="medium",
+                artifact=f"host:{redact_text(host)}:/etc/audit/rules.d/",
+                remediation_hint="Add watches for identity, sudoers, SSH, and firewall configs with disk-full safeguards.",
+                tags=["auditd", "runtime-defense"],
+            )
+        ], 0
+    rule_count = sum(1 for line in lines if line.startswith(("-w ", "-a ")))
+    return [], rule_count
+
+
 def _check_file_mode(path: Path, max_mode: int, rule_id: str, host: str) -> Finding | None:
     try:
         st = path.stat()
@@ -409,6 +472,14 @@ def collect_host_findings(
                 findings.append(found)
 
     # 5. Patch lifecycle & runtime defense posture
+    apt_bin = _which_sbin("apt-get")
+    if apt_bin:
+        rc, out = _run_cmd([apt_bin, "-s", "upgrade"], timeout=10)
+        if rc == 0 and out:
+            apt_findings, apt_stats = audit_apt_upgrades(out, host=resolved_host)
+            findings.extend(apt_findings)
+            host_meta.update(apt_stats)
+
     if Path("/var/run/reboot-required").exists():
         findings.append(
             Finding(
@@ -455,7 +526,15 @@ def collect_host_findings(
             )
         )
 
-    has_fim_or_edr = bool(_which_sbin("aide") or _which_sbin("falco") or _which_sbin("auditctl"))
+    auditctl_bin = _which_sbin("auditctl")
+    if auditctl_bin:
+        rc, out = _run_cmd([auditctl_bin, "-l"])
+        actl_findings, rule_count = audit_auditctl_rules(out, rc, host=resolved_host)
+        findings.extend(actl_findings)
+        if rule_count >= 0:
+            host_meta["auditctl_rules_count"] = rule_count
+
+    has_fim_or_edr = bool(_which_sbin("aide") or _which_sbin("falco") or auditctl_bin)
     if not has_fim_or_edr:
         findings.append(
             Finding(

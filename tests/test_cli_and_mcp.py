@@ -165,7 +165,7 @@ class TestCliAndMcp(unittest.TestCase):
             ]
             stdin_blob = "\n".join(json.dumps(r) for r in requests) + "\n"
 
-            # Default offline mode: 5 tools (no kavach_audit_host)
+            # Default offline+repo mode: 7 tools (no kavach_audit_host)
             proc = subprocess.run(
                 [sys.executable, "-m", "kavach", "mcp"],
                 cwd=str(ROOT),
@@ -188,12 +188,14 @@ class TestCliAndMcp(unittest.TestCase):
                     "kavach_diff_baseline",
                     "kavach_skill_map",
                     "kavach_remediate_plan",
+                    "kavach_audit_agent",
+                    "kavach_policy_check",
                 },
             )
             rem_payload = json.loads(lines[3]["result"]["content"][0]["text"])
             self.assertIn("plan", rem_payload)
 
-            # Opt-in live host mode: 6 tools (includes kavach_audit_host)
+            # Opt-in live host mode: 8 tools (includes kavach_audit_host)
             opt_in_req = "\n".join(
                 [
                     json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
@@ -212,7 +214,14 @@ class TestCliAndMcp(unittest.TestCase):
             self.assertEqual(proc_live.returncode, 0, proc_live.stderr)
             live_tools = {t["name"] for t in json.loads(proc_live.stdout)["result"]["tools"]}
             self.assertIn("kavach_audit_host", live_tools)
-            self.assertEqual(len(live_tools), 6)
+            self.assertEqual(len(live_tools), 8)
+
+            # Manifest pinning check
+            man_proc = _run_cli("mcp", "--print-manifest")
+            self.assertEqual(man_proc.returncode, 0, man_proc.stderr)
+            manifest = json.loads(man_proc.stdout)
+            self.assertEqual(manifest["tool_count"], 7)
+            self.assertEqual(len(manifest["bundle_sha256"]), 64)
 
 
 if __name__ == "__main__":

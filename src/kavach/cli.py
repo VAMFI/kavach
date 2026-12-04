@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,17 +18,28 @@ from kavach.adapters import (
     parse_ss_output,
     parse_testssl_json,
 )
+from kavach.audit_agent import audit_agent_workspace
 from kavach.audit_host import collect_host_findings
 from kavach.audit_web import audit_web_url
 from kavach.brief import format_diff_brief, format_posture_brief
 from kavach.correlate import correlate_findings
 from kavach.diff import check_fail_threshold, diff_posture_files
-from kavach.mcp_server import run_mcp_stdio
+from kavach.fixgen import generate_fix_patches
+from kavach.mcp_server import compute_tools_manifest, run_mcp_stdio
 from kavach.models import ExposureProfile, Finding, PostureReport
+from kavach.policy import evaluate_policy, format_policy_markdown, load_policy_file
 from kavach.redact import redact_obj
 from kavach.remediate import build_remediation_plan, format_remediation_markdown
-from kavach.runner import capture_local_exposure, detect_tools, run_local_scan
+from kavach.runner import capture_local_exposure, detect_tools, plan_local_scans, run_local_scan
 from kavach.sarif_export import report_to_sarif
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
 
 
 def _write_text(path: str | None, content: str) -> None:
@@ -99,6 +112,14 @@ def _cmd_audit_web(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_audit_agent(args: argparse.Namespace) -> int:
+    target = Path(args.target)
+    findings, meta = audit_agent_workspace(target)
+    report = correlate_findings(findings, host=target.name or "workspace", metadata=meta)
+    _emit_report_outputs(report, args)
+    return 0
+
+
 def _cmd_correlate(args: argparse.Namespace) -> int:
     findings: list[Finding] = []
     lynis_meta: dict[str, Any] = {}
@@ -130,6 +151,10 @@ def _cmd_remediate_plan(args: argparse.Namespace) -> int:
     plan = build_remediation_plan(posture_data)
     md = format_remediation_markdown(plan)
 
+    if args.emit_patches:
+        patches = generate_fix_patches(posture_data, Path(args.emit_patches))
+        plan["emitted_patches"] = patches
+
     if args.json_out:
         _write_text(args.json_out, json.dumps(plan, indent=2) + "\n")
     if args.md_out:
@@ -142,6 +167,28 @@ def _cmd_remediate_plan(args: argparse.Namespace) -> int:
     else:
         print(f"Generated lockout-safe remediation plan ({plan['total_steps']} step(s)) -> {args.md_out}")
     return 0
+
+
+def _cmd_policy_check(args: argparse.Namespace) -> int:
+    posture = json.loads(Path(args.posture).read_text(encoding="utf-8"))
+    policy = load_policy_file(args.policy)
+    verdict = evaluate_policy(posture, policy)
+    md = format_policy_markdown(verdict)
+
+    if args.json_out:
+        _write_text(args.json_out, json.dumps(verdict, indent=2) + "\n")
+    if args.md_out:
+        _write_text(args.md_out, md)
+
+    if args.json_stdout:
+        print(json.dumps(verdict, indent=2))
+    elif not args.md_out:
+        sys.stdout.write(md)
+    else:
+        status = "PASS" if verdict["passed"] else "FAIL"
+        print(f"Policy verdict: {status} ({len(verdict['violations'])} violation(s))")
+
+    return 0 if verdict["passed"] else 2
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
@@ -165,9 +212,127 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
-    res = run_local_scan(Path(args.target), Path(args.out_dir), dry_run=args.dry_run)
+    out_dir = Path(args.out_dir)
+    _ensure_private_dir(out_dir)
+    res = run_local_scan(Path(args.target), out_dir, dry_run=args.dry_run)
     print(json.dumps(res, indent=2))
     return 0
+
+
+def _cmd_protect(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir)
+    _ensure_private_dir(out_dir)
+
+    findings: list[Finding] = []
+    exposure: ExposureProfile | None = None
+    metadata: dict[str, Any] = {"modes": []}
+
+    if args.host:
+        metadata["modes"].append("host")
+        h_findings, h_exp, h_meta = collect_host_findings(host=args.host_name, include_udp=args.include_udp)
+        findings.extend(h_findings)
+        exposure = h_exp
+        metadata["host_audit"] = h_meta
+
+    if args.repo:
+        metadata["modes"].append("repo")
+        repo_path = Path(args.repo)
+        a_findings, a_meta = audit_agent_workspace(repo_path)
+        findings.extend(a_findings)
+        metadata["agent_audit"] = a_meta
+
+        ext_dir = out_dir / "external"
+        _ensure_private_dir(ext_dir)
+        ext_runs: list[dict[str, Any]] = []
+        for job in plan_local_scans(repo_path, ext_dir):
+            proc = subprocess.run(job["cmd"], capture_output=True, text=True, timeout=300, check=False)
+            sarif_p = Path(job["sarif_path"])
+            parsed_n = 0
+            if sarif_p.is_file():
+                parsed = parse_sarif_file(sarif_p)
+                findings.extend(parsed)
+                parsed_n = len(parsed)
+            ext_runs.append({"tool": job["tool"], "returncode": proc.returncode, "findings": parsed_n})
+        metadata["external_repo_scans"] = ext_runs
+
+    for url in args.url or []:
+        if "web" not in metadata["modes"]:
+            metadata["modes"].append("web")
+        w_findings, w_exp, w_meta = audit_web_url(url, timeout=args.timeout)
+        findings.extend(w_findings)
+        metadata.setdefault("web_audits", []).append(w_meta)
+        if exposure is None:
+            exposure = w_exp
+        else:
+            exposure.public_endpoints = sorted(set(exposure.public_endpoints) | set(w_exp.public_endpoints))
+
+    for sp in args.sarif or []:
+        findings.extend(parse_sarif_file(sp))
+    for lp in args.lynis or []:
+        f_list, l_meta = parse_lynis_report(lp)
+        findings.extend(f_list)
+        metadata["lynis"] = l_meta
+    for tp in args.testssl or []:
+        findings.extend(parse_testssl_json(tp))
+
+    host_label = args.host_name or (exposure.host if exposure else "") or "workspace"
+    report = correlate_findings(findings, exposure=exposure, host=host_label, metadata=metadata)
+    report_dict = report.to_dict()
+
+    posture_path = out_dir / "posture.json"
+    sarif_path = out_dir / "posture.sarif"
+    brief_path = out_dir / "agent-brief.md"
+    plan_path = out_dir / "remediation-plan.md"
+
+    posture_path.write_text(json.dumps(report_dict, indent=2) + "\n", encoding="utf-8")
+    sarif_path.write_text(json.dumps(report_to_sarif(report), indent=2) + "\n", encoding="utf-8")
+    brief_path.write_text(format_posture_brief(report, max_findings=args.max_findings), encoding="utf-8")
+    plan = build_remediation_plan(report_dict)
+    plan_path.write_text(format_remediation_markdown(plan), encoding="utf-8")
+
+    summary: dict[str, Any] = {
+        "host": report.host,
+        "posture_score": report.posture_score,
+        "grade": report.grade,
+        "counts": report.counts,
+        "tools_ingested": report.tools_ingested,
+        "out_dir": str(out_dir.resolve()),
+        "artifacts": {
+            "posture_json": str(posture_path),
+            "posture_sarif": str(sarif_path),
+            "agent_brief_md": str(brief_path),
+            "remediation_plan_md": str(plan_path),
+        },
+    }
+
+    if args.emit_patches:
+        patches = generate_fix_patches(report_dict, out_dir / "patches")
+        summary["patches_emitted"] = patches
+
+    exit_code = 0
+    if args.policy:
+        verdict = evaluate_policy(report_dict, load_policy_file(args.policy))
+        verdict_json = out_dir / "policy-verdict.json"
+        verdict_md = out_dir / "policy-verdict.md"
+        verdict_json.write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
+        verdict_md.write_text(format_policy_markdown(verdict), encoding="utf-8")
+        summary["policy_passed"] = verdict["passed"]
+        summary["policy_violations"] = len(verdict["violations"])
+        if not verdict["passed"]:
+            exit_code = 2
+
+    if args.baseline:
+        diff = diff_posture_files(args.baseline, posture_path)
+        diff_json = out_dir / "diff.json"
+        diff_md = out_dir / "diff.md"
+        diff_json.write_text(json.dumps(redact_obj(diff.to_dict()), indent=2) + "\n", encoding="utf-8")
+        diff_md.write_text(format_diff_brief(diff), encoding="utf-8")
+        summary["diff_score_delta"] = diff.score_delta
+        if check_fail_threshold(diff, args.fail_on):
+            exit_code = 2
+
+    print(json.dumps(summary, indent=2))
+    return exit_code
 
 
 def _cmd_skill_map(args: argparse.Namespace) -> int:
@@ -197,6 +362,13 @@ def _cmd_skill_map(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    if args.print_manifest:
+        print(json.dumps(compute_tools_manifest(allow_live_host_audit=args.allow_live_host_audit), indent=2))
+        return 0
+    return run_mcp_stdio(allow_live_host_audit=args.allow_live_host_audit)
+
+
 def _add_report_output_flags(parser: argparse.ArgumentParser, include_plan: bool = True) -> None:
     parser.add_argument("--max-findings", type=int, default=20, help="Max findings in Markdown Action Packet")
     parser.add_argument("--sarif-out", help="Write unified OASIS SARIF 2.1.0 output")
@@ -210,7 +382,7 @@ def _add_report_output_flags(parser: argparse.ArgumentParser, include_plan: bool
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kavach",
-        description="Agent-first defensive server security normalizer, native auditor, correlator, and MCP server.",
+        description="Agent-first defensive server security normalizer, native auditor, policy engine, and MCP server.",
     )
     parser.add_argument("--version", action="version", version=f"kavach {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -237,6 +409,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_report_output_flags(p_aweb, include_plan=True)
     p_aweb.set_defaults(func=_cmd_audit_web)
 
+    p_aagent = sub.add_parser("audit-agent", help="Audit MCP JSON configs and AI skill/instruction markdown files")
+    p_aagent.add_argument("--target", default=".", help="Workspace directory to scan read-only")
+    _add_report_output_flags(p_aagent, include_plan=True)
+    p_aagent.set_defaults(func=_cmd_audit_agent)
+
     p_corr = sub.add_parser("correlate", help="Normalize, redact, and correlate scanner outputs")
     p_corr.add_argument("--sarif", action="append", help="Path to SARIF 2.1.0 file (repeatable)")
     p_corr.add_argument("--lynis", action="append", help="Path to lynis-report.dat (repeatable)")
@@ -251,10 +428,37 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rem = sub.add_parser("remediate-plan", help="Generate lockout-safe human-approved remediation runbook")
     p_rem.add_argument("--posture", required=True, help="Path to posture.json")
+    p_rem.add_argument("--emit-patches", help="Directory to write non-destructive drop-in hardening snippets")
     p_rem.add_argument("--json-out", help="Write remediation JSON to file")
     p_rem.add_argument("--md-out", help="Write remediation Markdown to file")
     p_rem.add_argument("--json", dest="json_stdout", action="store_true", help="Print remediation JSON to stdout")
     p_rem.set_defaults(func=_cmd_remediate_plan)
+
+    p_pol = sub.add_parser("policy-check", help="Evaluate posture.json against a Policy-as-Code JSON file")
+    p_pol.add_argument("--posture", required=True, help="Path to posture.json")
+    p_pol.add_argument("--policy", required=True, help="Path to policy JSON")
+    p_pol.add_argument("--json-out", help="Write verdict JSON to file")
+    p_pol.add_argument("--md-out", help="Write verdict Markdown to file")
+    p_pol.add_argument("--json", dest="json_stdout", action="store_true", help="Print verdict JSON to stdout")
+    p_pol.set_defaults(func=_cmd_policy_check)
+
+    p_prot = sub.add_parser("protect", help="Unified orchestrator: audit host/repo/web + external tools + policy + patches")
+    p_prot.add_argument("--host", action="store_true", help="Include read-only local host & Proxmox audit")
+    p_prot.add_argument("--host-name", help="Override host label")
+    p_prot.add_argument("--include-udp", action="store_true", help="Include UDP UNCONN sockets")
+    p_prot.add_argument("--repo", help="Local repository/workspace path to audit (agent configs + installed OSS scanners)")
+    p_prot.add_argument("--url", action="append", help="Authorized URL for passive TLS/HTTP header check (repeatable)")
+    p_prot.add_argument("--timeout", type=float, default=10.0, help="HTTP/TLS timeout seconds")
+    p_prot.add_argument("--sarif", action="append", help="Additional SARIF 2.1.0 file (repeatable)")
+    p_prot.add_argument("--lynis", action="append", help="Additional lynis-report.dat (repeatable)")
+    p_prot.add_argument("--testssl", action="append", help="Additional testssl.sh JSON (repeatable)")
+    p_prot.add_argument("--policy", help="Policy-as-Code JSON file to enforce")
+    p_prot.add_argument("--baseline", help="Baseline posture.json for drift diff")
+    p_prot.add_argument("--fail-on", choices=["critical", "high", "medium", "low"], help="Exit 2 on drift >= threshold")
+    p_prot.add_argument("--emit-patches", action="store_true", help="Emit non-destructive drop-in hardening snippets")
+    p_prot.add_argument("--max-findings", type=int, default=20, help="Max findings in Action Packet")
+    p_prot.add_argument("--out-dir", default=".kavach-out", help="Private (0700) output directory for artifacts")
+    p_prot.set_defaults(func=_cmd_protect)
 
     p_diff = sub.add_parser("diff", help="Compare baseline vs current posture.json files")
     p_diff.add_argument("--baseline", required=True, help="Baseline posture.json path")
@@ -284,9 +488,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument(
         "--allow-live-host-audit",
         action="store_true",
-        help="Opt-in to expose kavach_audit_host tool (default: offline artifacts only)",
+        help="Opt-in to expose kavach_audit_host tool (default: offline + repo checks only)",
     )
-    p_mcp.set_defaults(func=lambda args: run_mcp_stdio(allow_live_host_audit=args.allow_live_host_audit))
+    p_mcp.add_argument(
+        "--print-manifest",
+        action="store_true",
+        help="Print deterministic SHA-256 hashes of exposed MCP tool schemas and exit",
+    )
+    p_mcp.set_defaults(func=_cmd_mcp)
 
     return parser
 

@@ -6,6 +6,8 @@ import unittest
 
 from kavach.adapters.exposure import parse_nft_ruleset_json, parse_ss_output
 from kavach.audit_host import (
+    audit_apt_upgrades,
+    audit_auditctl_rules,
     audit_pct_configs,
     audit_pveproxy_text,
     audit_sshd_text,
@@ -132,6 +134,30 @@ class TestAuditHostAndExposure(unittest.TestCase):
         self.assertTrue(summary["ipv4_protected"])
         self.assertTrue(summary["ipv6_protected"])
         self.assertEqual(summary["active_engines"], ["fail2ban", "nftables"])
+
+    def test_apt_upgrades_and_auditctl_rules(self) -> None:
+        apt_sec = "\n".join(
+            [
+                "Inst openssl [3.0.11] (3.0.14 Debian-Security:12/bookworm-security [amd64])",
+                "Inst curl [7.88.1] (7.88.2 Debian:12/bookworm [amd64])",
+            ]
+        )
+        f_sec, stats = audit_apt_upgrades(apt_sec, host="srv-01")
+        self.assertEqual(stats["apt_pending_security"], 1)
+        self.assertEqual([f.rule_id for f in f_sec], ["PATCH-PENDING-SECURITY"])
+
+        # Non-root auditctl failure skips gracefully
+        f_perm, cnt_perm = audit_auditctl_rules("You must be root", 255, host="srv-01")
+        self.assertEqual(f_perm, [])
+        self.assertEqual(cnt_perm, -1)
+
+        f_none, cnt_none = audit_auditctl_rules("No rules\n", 0, host="srv-01")
+        self.assertEqual([f.rule_id for f in f_none], ["RT-AUDITD-NO-RULES"])
+        self.assertEqual(cnt_none, 0)
+
+        f_ok, cnt_ok = audit_auditctl_rules("-w /etc/passwd -p wa -k identity\n", 0, host="srv-01")
+        self.assertEqual(f_ok, [])
+        self.assertEqual(cnt_ok, 1)
 
 
 if __name__ == "__main__":

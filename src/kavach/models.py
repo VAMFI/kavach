@@ -25,6 +25,7 @@ VALID_CATEGORIES = frozenset(
         "tls-http",
         "runtime-defense",
         "exposure",
+        "agent-mcp",
     }
 )
 

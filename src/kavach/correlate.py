@@ -59,6 +59,11 @@ _CATEGORY_ROUTING: dict[str, tuple[str, str, str]] = {
         "observe-first-rollout",
         "Verify admin CIDR allowlists and observe alerts cleanly before enabling blocking.",
     ),
+    "agent-mcp": (
+        "agent-mcp-security-audit",
+        "code-fix-and-reverify",
+        "Re-run `kavach audit-agent --target <dir>` and verify MCP tool manifest hashes.",
+    ),
 }
 
 _SEVERITY_WEIGHTS: dict[str, int] = {
