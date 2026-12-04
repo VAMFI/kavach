@@ -2,6 +2,20 @@
 
 All notable changes to `kavach` are documented in this file.
 
+## [0.5.0] — 2026-12-04
+
+### Added
+- **Deep Proxmox VE & LXC Guest Fleet Auditing (`src/kavach/audit_host.py`, `--include-guests`):** Audits `cluster.fw` `policy_in`, `pveum` TFA enrollment & API token `privsep`/`expiry`, `pvenode` cert expiry, guest NIC `firewall=1` flags, `/etc/sudoers*` wildcard `NOPASSWD`, bounded secret file permissions, and parallel read-only `pct exec` LXC guest posture (`LXC-SSH-*`, `LXC-PATCH-PENDING-SECURITY`, `LXC-WILDCARD-LISTENER`, `LXC-FILE-SECRET-PERMS`).
+- **100% Native Verify Coverage & Parallel Batch Verify (`src/kavach/verify.py`, `--all`):** Added internal read-only probes for all host, apt, sudoers, auditd, runtime, Proxmox, and LXC guest rules, plus `kavach verify --all` and MCP `kavach_verify_batch`.
+- **In-Memory MCP `posture_id` Cache & Passive Web Tool (`src/kavach/mcp_server.py`):** Added `kavach_audit_web` and `kavach_verify_batch` (`12` default tools; `13` with `--allow-live-host-audit`), plus bounded zero-disk `posture_id` caching so agents can chain `list`/`explain`/`verify`/`remediate-plan`/`policy-check` without temp JSON files.
+- **Fleet Targets & CLI Ergonomics (`src/kavach/cli.py`):** Added `protect --targets <json>`, `--include-guests`, `verify --all --min-severity`, and `--path` alias for `--target`.
+- **Deterministic Agent Self-Test Eval Loop (`evals/agent_loop_eval.py`):** Verifies 0% false-positive rate on doc/env placeholders, real hazard detection, 100% native probe coverage, and full MCP `posture_id` round-trips (plus `--live-smoke`).
+
+### Fixed
+- **Placeholder False Positives (`src/kavach/redact.py`):** Prevented false secret redaction/alerts on shell env refs (`$VAR`, `${VAR}`) and doc placeholders (`<api-key>`, `Bearer <api-key>`).
+- **Proxmox Firewall `policy_in: ACCEPT` Blind Spot (`src/kavach/adapters/exposure.py`, `src/kavach/runner.py`):** Stopped counting `pve-firewall status == running` as protected when `cluster.fw` sets `policy_in: ACCEPT`.
+- **`ss -tlnp` Column Layout & JSON API Header Context (`src/kavach/adapters/exposure.py`, `src/kavach/audit_web.py`):** Supported single-family `ss -tlnp` output without `Netid`, tailored JSON API CSP advice (`default-src 'none'`), and avoided escalating informational JSON API headers.
+
 ## [0.4.0] — 2026-12-03
 
 ### Breaking Changes

@@ -71,19 +71,19 @@ Measured locally on this repository's multi-scanner + OCSF + OpenVEX benchmark (
 
 | Command | Purpose | Mutates Host? |
 | :--- | :--- | :--- |
-| `kavach protect` | Parallel unified orchestrator (`--host`, `--repo`, `--url`, `--sarif`, `--ocsf`, `--vex`, `--policy`, `--emit-patches`) | No (read-only) |
+| `kavach protect` | Parallel unified orchestrator (`--host`, `--include-guests`, `--repo`, `--url`, `--targets`, `--sarif`, `--ocsf`, `--vex`, `--policy`, `--emit-patches`) | No (read-only) |
 | `kavach explain` | Level-3 deep dossier (`detected_infra`, `observed`, `expected`, `standards_refs`, `research_query`) | No (offline) |
-| `kavach verify` | Surgical `<1s` internal read-only re-check for one `fingerprint` (`RESOLVED` / `STILL_OPEN`) | No (read-only) |
-| `kavach audit-host` | Zero-dep Linux & Proxmox VE security audit (`sshd -T`, `nft -j`, `apt-get -s`, `auditctl`, `sysctl`, parallel `pct`) | No (read-only) |
-| `kavach audit-web --url <URL>` | Strictly passive TLS version/expiry + OWASP security header/CORS/cookie + edge detection | No (passive) |
+| `kavach verify` | Surgical `<1s` internal read-only re-check (`--fingerprint <fp>` or `--all` parallel batch) | No (read-only) |
+| `kavach audit-host` | Zero-dep Linux & Proxmox VE security audit (`sshd -T`, `nft -j`, `pveum`, `cluster.fw`, `--include-guests` parallel LXC audit) | No (read-only) |
+| `kavach audit-web --url <URL>` | Strictly passive TLS version/expiry + content-type-aware HTTP header/CORS/cookie + edge detection | No (passive) |
 | `kavach audit-agent --target <DIR>` | Audit MCP JSON configs & `SKILL.md`/`AGENTS.md` for secrets, unpinned runners, injection | No (read-only) |
 | `kavach policy-check` | Enforce Policy-as-Code budgets, allowed ports, IPv6 parity, and expiring waivers | No (offline) |
 | `kavach remediate-plan` | Generate phased runbook + `--emit-patches` infra-matched drop-in snippets | No (read-only) |
 | `kavach correlate` | Deduplicate, VEX-filter, redact, enrich infra, and export SARIF 2.1.0 + Action Packet | No (offline) |
 | `kavach diff` | Compare baseline vs current `posture.json`; `--fail-on` exits `2` on regressions | No (offline) |
-| `kavach capture-exposure` | Capture `ss -tulnp` TCP `LISTEN` sockets + `nftables`/`pve-firewall` summary | No (read-only) |
+| `kavach capture-exposure` | Capture `ss -tulnp` / `ss -tlnp` TCP `LISTEN` sockets + `nftables`/`pve-firewall` summary | No (read-only) |
 | `kavach doctor` / `scan` / `skill-map` | Check installed OSS scanners / run local scanners / group findings by `/skill-foundry` skill | No (read-only) |
-| `kavach mcp` | Progressive-disclosure stdio MCP (`10` default tools, `--print-manifest`, `--allow-live-host-audit`) | No (read-only) |
+| `kavach mcp` | Progressive-disclosure stdio MCP (`12` default tools with `posture_id` cache; `13` with `--allow-live-host-audit`) | No (read-only) |
 
 ---
 

@@ -124,6 +124,9 @@ def evaluate_http_headers(
     for k, v in headers:
         by_name.setdefault(k.strip().lower(), []).append(v.strip())
 
+    content_types = [v.lower() for v in by_name.get("content-type", [])]
+    is_json_api = any("application/json" in ct or "application/problem+json" in ct for ct in content_types)
+
     findings: list[Finding] = []
 
     if is_https and "strict-transport-security" not in by_name:
@@ -143,6 +146,11 @@ def evaluate_http_headers(
         )
 
     if "content-security-policy" not in by_name and "content-security-policy-report-only" not in by_name:
+        csp_hint = (
+            "For JSON/API responses, emit `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`."
+            if is_json_api
+            else "Stage a conservative `Content-Security-Policy-Report-Only` policy before enforcing."
+        )
         findings.append(
             Finding(
                 tool="kavach-web",
@@ -153,7 +161,12 @@ def evaluate_http_headers(
                 raw_severity="medium",
                 exposure_tier="public-internet",
                 artifact=artifact,
-                remediation_hint="Stage a conservative `Content-Security-Policy-Report-Only` policy before enforcing.",
+                remediation_hint=csp_hint,
+                expected=(
+                    "JSON API responses emit `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`."
+                    if is_json_api
+                    else ""
+                ),
                 tags=["http-headers", "csp"],
             )
         )
@@ -197,9 +210,13 @@ def evaluate_http_headers(
                 tool="kavach-web",
                 rule_id="HTTP-MISSING-PERMISSIONS-POLICY",
                 title="Missing Permissions-Policy header",
-                message="Response lacks `Permissions-Policy`.",
+                message=(
+                    "JSON API response lacks `Permissions-Policy` (informational unless HTML is served)."
+                    if is_json_api
+                    else "Response lacks `Permissions-Policy`."
+                ),
                 category="tls-http",
-                raw_severity="low",
+                raw_severity="info" if is_json_api else "low",
                 exposure_tier="public-internet",
                 artifact=artifact,
                 remediation_hint="Restrict unused browser capabilities via `Permissions-Policy`.",
@@ -335,22 +352,25 @@ def audit_web_url(
 
     raw_headers: list[tuple[str, str]] = []
     status_code = 0
+    final_url = url
     for method in ("HEAD", "GET"):
         req = urllib.request.Request(
             url,
             method=method,
             headers={
-                "User-Agent": "kavach-passive-audit/0.2",
+                "User-Agent": "kavach-passive-audit/0.5",
                 "Origin": probe_origin,
             },
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 status_code = int(getattr(resp, "status", 200))
+                final_url = redact_text(resp.geturl() or url)
                 raw_headers = list(resp.headers.items())
                 break
         except urllib.error.HTTPError as err:
             status_code = int(err.code)
+            final_url = redact_text(getattr(err, "url", "") or url)
             raw_headers = list(err.headers.items()) if err.headers else []
             if method == "HEAD" and err.code == 405:
                 continue
@@ -360,6 +380,10 @@ def audit_web_url(
             break
 
     meta["http_status"] = status_code
+    meta["final_url"] = final_url
+    ct_vals = [v for k, v in raw_headers if k.strip().lower() == "content-type"]
+    if ct_vals:
+        meta["content_type"] = ct_vals[0]
     edge_info = detect_web_edge(raw_headers) if raw_headers else {"edge": "unknown", "origin_may_be_masked": False, "hint": ""}
     meta["detected_edge"] = edge_info
     edge_name = str(edge_info.get("edge") or "unknown")

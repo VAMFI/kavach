@@ -69,7 +69,13 @@ class TestAuditAgent(unittest.TestCase):
             },
         )
 
-        clean_md = "# Safe Skill\nVerify checksum before running pinned packages.\n"
+        clean_md = (
+            "# Safe Skill\n"
+            "Verify checksum before running pinned packages.\n"
+            '-H "x-csrf-token: $CSRF_TOKEN"\n'
+            "- `Authorization: Bearer <api-key>`\n"
+            "- `Authorization: <api-key>`\n"
+        )
         self.assertEqual(audit_skill_markdown(clean_md, "SKILL.md"), [])
 
     def test_audit_agent_workspace_walks_configs_and_skills(self) -> None:

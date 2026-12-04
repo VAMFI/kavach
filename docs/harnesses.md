@@ -4,16 +4,18 @@
 
 ## 1. Progressive-Disclosure MCP Server (`kavach mcp`) & Tool Pinning
 
-By default, `kavach mcp` exposes **10 offline/workspace/web-read-only tools**:
+By default, `kavach mcp` exposes **12 offline/workspace/passive-web-read-only tools**:
 - `kavach_doctor`
-- `kavach_correlate` *(defaults to `detail="summary"`, ~500 tokens)*
-- `kavach_list_findings` *(Level-2 filtered pagination)*
+- `kavach_correlate` *(defaults to `detail="summary"`, returns cached `posture_id`)*
+- `kavach_list_findings` *(Level-2 filtered pagination by `posture_path` or `posture_id`)*
 - `kavach_explain` *(Level-3 single-finding infra + research contract)*
 - `kavach_verify` *(surgical `<1s` internal probe re-check)*
+- `kavach_verify_batch` *(parallel surgical verification across matching findings)*
 - `kavach_diff_baseline`
 - `kavach_skill_map`
 - `kavach_remediate_plan`
-- `kavach_audit_agent` *(defaults to `detail="summary"`)*
+- `kavach_audit_agent` *(defaults to `detail="summary"`, returns `posture_id`)*
+- `kavach_audit_web` *(strictly passive TLS + HTTP header/CORS/cookie check, returns `posture_id`)*
 - `kavach_policy_check`
 
 Configure in your harness MCP settings (replace `<KAVACH_REPO>` with your clone path):
@@ -29,7 +31,7 @@ Configure in your harness MCP settings (replace `<KAVACH_REPO>` with your clone 
 }
 ```
 
-To opt in to live read-only host posture inspection (`kavach_audit_host` + host probes inside `kavach_verify`, `11` tools total):
+To opt in to live read-only host & LXC guest posture inspection (`kavach_audit_host` + host/LXC probes inside `kavach_verify` / `kavach_verify_batch`, `13` tools total):
 
 ```json
 {

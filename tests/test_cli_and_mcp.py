@@ -171,7 +171,7 @@ class TestCliAndMcp(unittest.TestCase):
             ]
             stdin_blob = "\n".join(json.dumps(r) for r in requests) + "\n"
 
-            # Default offline+repo mode: 10 tools (no kavach_audit_host)
+            # Default offline+repo mode: 12 tools (includes kavach_audit_web + kavach_verify_batch, no kavach_audit_host)
             proc = subprocess.run(
                 [sys.executable, "-m", "kavach", "mcp"],
                 cwd=str(ROOT),
@@ -194,17 +194,19 @@ class TestCliAndMcp(unittest.TestCase):
                     "kavach_list_findings",
                     "kavach_explain",
                     "kavach_verify",
+                    "kavach_verify_batch",
                     "kavach_diff_baseline",
                     "kavach_skill_map",
                     "kavach_remediate_plan",
                     "kavach_audit_agent",
+                    "kavach_audit_web",
                     "kavach_policy_check",
                 },
             )
             rem_payload = json.loads(lines[3]["result"]["content"][0]["text"])
             self.assertIn("plan", rem_payload)
 
-            # Progressive disclosure MCP round-trip (summary default -> list -> explain)
+            # Progressive disclosure MCP round-trip using cached posture_id (summary -> list -> explain -> verify_batch)
             prog_reqs = "\n".join(
                 [
                     json.dumps(
@@ -225,7 +227,18 @@ class TestCliAndMcp(unittest.TestCase):
                             "method": "tools/call",
                             "params": {
                                 "name": "kavach_list_findings",
-                                "arguments": {"posture_path": str(posture_path), "min_severity": "high", "limit": 5},
+                                "arguments": {"posture_id": "latest", "min_severity": "high", "limit": 5},
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 12,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "kavach_verify_batch",
+                                "arguments": {"posture_id": "latest"},
                             },
                         }
                     ),
@@ -245,11 +258,14 @@ class TestCliAndMcp(unittest.TestCase):
             prog_lines = [json.loads(line) for line in prog_proc.stdout.splitlines() if line.strip()]
             corr_sum = json.loads(prog_lines[0]["result"]["content"][0]["text"])
             self.assertIn("top_blockers", corr_sum)
+            self.assertTrue(corr_sum.get("posture_id", "").startswith("posture-"))
             self.assertNotIn("brief_markdown", corr_sum)
             list_res = json.loads(prog_lines[1]["result"]["content"][0]["text"])
             self.assertGreaterEqual(list_res["total_matched"], 1)
+            batch_res = json.loads(prog_lines[2]["result"]["content"][0]["text"])
+            self.assertEqual(batch_res["total"], 2)
 
-            # Opt-in live host mode: 11 tools (includes kavach_audit_host)
+            # Opt-in live host mode: 13 tools (includes kavach_audit_host)
             opt_in_req = "\n".join(
                 [
                     json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
@@ -268,14 +284,21 @@ class TestCliAndMcp(unittest.TestCase):
             self.assertEqual(proc_live.returncode, 0, proc_live.stderr)
             live_tools = {t["name"] for t in json.loads(proc_live.stdout)["result"]["tools"]}
             self.assertIn("kavach_audit_host", live_tools)
-            self.assertEqual(len(live_tools), 11)
+            self.assertEqual(len(live_tools), 13)
 
             # Manifest pinning check
             man_proc = _run_cli("mcp", "--print-manifest")
             self.assertEqual(man_proc.returncode, 0, man_proc.stderr)
             manifest = json.loads(man_proc.stdout)
-            self.assertEqual(manifest["tool_count"], 10)
+            self.assertEqual(manifest["tool_count"], 12)
             self.assertEqual(len(manifest["bundle_sha256"]), 64)
+
+            # audit-agent --path alias & verify --all CLI
+            ag_proc = _run_cli("audit-agent", "--path", str(ROOT), "--json")
+            self.assertEqual(ag_proc.returncode, 0, ag_proc.stderr)
+            v_all = _run_cli("verify", "--posture", str(posture_path), "--all", "--json")
+            self.assertEqual(v_all.returncode, 3, v_all.stderr)
+            self.assertEqual(json.loads(v_all.stdout)["total"], 2)
 
 
 if __name__ == "__main__":

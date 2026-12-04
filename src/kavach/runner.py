@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from kavach.adapters.exposure import parse_firewall_context, parse_ss_output
+from kavach.adapters.exposure import parse_firewall_context, parse_pve_cluster_fw, parse_ss_output
 from kavach.adapters.sarif_native import parse_sarif_file
 from kavach.brief import format_posture_brief
 from kavach.correlate import correlate_findings
@@ -86,11 +86,19 @@ def collect_firewall_summary() -> dict[str, Any]:
                 nft_json = None
 
     pve_fw_enabled = False
+    pve_fw_policy_in = "DROP"
     pve_fw_bin = _which_sbin("pve-firewall")
     if pve_fw_bin:
         rc, out = _run_readonly_cmd([pve_fw_bin, "status"])
         if rc == 0 and "running" in out.lower():
             pve_fw_enabled = True
+            cluster_fw = Path("/etc/pve/firewall/cluster.fw")
+            if cluster_fw.is_file():
+                try:
+                    parsed_fw = parse_pve_cluster_fw(cluster_fw.read_text(encoding="utf-8", errors="replace"))
+                    pve_fw_policy_in = str(parsed_fw.get("policy_in") or "DROP")
+                except OSError:
+                    pass
 
     ufw_active = False
     ufw_bin = _which_sbin("ufw")
@@ -122,6 +130,7 @@ def collect_firewall_summary() -> dict[str, Any]:
     return parse_firewall_context(
         nft_json=nft_json,
         pve_firewall_enabled=pve_fw_enabled,
+        pve_firewall_policy_in=pve_fw_policy_in,
         iptables_input_policy=ipt_policy,
         ip6tables_input_policy=ip6t_policy,
         ufw_active=ufw_active,

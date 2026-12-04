@@ -119,6 +119,29 @@ class TestFixgenAndProtect(unittest.TestCase):
             self.assertTrue((out_dir / "policy-verdict.json").is_file())
             self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o700)
 
+    def test_protect_targets_manifest(self) -> None:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT / "src")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            manifest = td_p / "targets.json"
+            manifest.write_text(
+                json.dumps({"sarif": [str(FIXTURES / "sample_trivy.sarif")], "host_name": "fleet-test"}),
+                encoding="utf-8",
+            )
+            out_dir = td_p / "out"
+            proc = subprocess.run(
+                [sys.executable, "-m", "kavach", "protect", "--targets", str(manifest), "--out-dir", str(out_dir)],
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["host"], "fleet-test")
+
 
 if __name__ == "__main__":
     unittest.main()

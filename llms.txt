@@ -10,6 +10,7 @@
 - [examples/policy.strict.json](examples/policy.strict.json): Starter declarative Policy-as-Code budget & waiver file.
 - [Dockerfile](Dockerfile): Non-root defensive container suite (`kavach`, pinned SHA-256 `trivy` + `gitleaks`, `testssl.sh`).
 - [evals/benchmark.py](evals/benchmark.py): Reproducible token-reduction, VEX noise-reduction, and verify latency benchmark.
+- [evals/agent_loop_eval.py](evals/agent_loop_eval.py): Deterministic false-positive immunity, probe-coverage, and MCP `posture_id` evaluation loop (`--live-smoke` opt-in).
 - [SECURITY.md](SECURITY.md) & [CONTRIBUTING.md](CONTRIBUTING.md): Defensive policy and contribution guidelines.
 - [bin/kavach](bin/kavach): Portable CLI launcher (`PYTHONPATH=src python3 -m kavach`).
 
@@ -17,8 +18,8 @@
 - [cli.py](src/kavach/cli.py): Subcommands `protect`, `explain`, `verify`, `audit-host`, `audit-web`, `audit-agent`, `policy-check`, `correlate`, `remediate-plan`, `diff`, `capture-exposure`, `doctor`, `scan`, `skill-map`, `mcp`.
 - [infra.py](src/kavach/infra.py): Passive web-edge & host infra fingerprinting plus `observed`/`expected`/`research_query`/`verify_target` contract enrichment.
 - [vex.py](src/kavach/vex.py): Scoped OpenVEX v0.2.0 and CycloneDX VEX `not_affected` filter matching CVE ID + product/PURL.
-- [verify.py](src/kavach/verify.py): Injection-safe surgical single-finding probe dispatcher (`RESOLVED` / `STILL_OPEN` / `UNVERIFIABLE`).
-- [audit_host.py](src/kavach/audit_host.py): Zero-dep Linux (`sshd -T`, `sysctl`, `apt-get -s`, `auditctl -l`, UID-0/perms) and parallelized Proxmox VE (`pveproxy`, `pve-firewall`, `pct`) auditor.
+- [verify.py](src/kavach/verify.py): Injection-safe surgical single-finding and parallel `--all` probe dispatcher (`RESOLVED` / `STILL_OPEN` / `UNVERIFIABLE`).
+- [audit_host.py](src/kavach/audit_host.py): Zero-dep Linux (`sshd -T`, `sysctl`, `apt-get -s`, `auditctl -l`, `sudoers`, perms) and Proxmox VE (`pveproxy`, `cluster.fw`, `pveum` TFA/tokens, certs, `pct`, `--include-guests` parallel LXC auditor).
 - [audit_web.py](src/kavach/audit_web.py): Strictly passive TLS version/cert expiry and HTTP header/cookie/CORS + web-edge auditor.
 - [audit_agent.py](src/kavach/audit_agent.py): Read-only MCP JSON config and AI skill/instruction markdown auditor.
 - [policy.py](src/kavach/policy.py): Declarative Policy-as-Code evaluator with severity budgets, allowed ports, IPv6 parity enforcement, and expiring waivers.
@@ -29,7 +30,7 @@
 - [diff.py](src/kavach/diff.py): Baseline drift comparison and `--fail-on` CI exit gate.
 - [sarif_export.py](src/kavach/sarif_export.py): OASIS SARIF 2.1.0 exporter (`partialFingerprints.kavach/v1` + infra contract properties).
 - [redact.py](src/kavach/redact.py): Deterministic credential, token, JWT, PEM key, and password-hash scrubber.
-- [mcp_server.py](src/kavach/mcp_server.py): Pure-stdlib progressive-disclosure stdio MCP server with SHA-256 `--print-manifest` tool pinning (`10` default tools; `11` with `--allow-live-host-audit`).
+- [mcp_server.py](src/kavach/mcp_server.py): Pure-stdlib progressive-disclosure stdio MCP server with `posture_id` cache and SHA-256 `--print-manifest` tool pinning (`12` default tools; `13` with `--allow-live-host-audit`).
 
 ## Adapters (`src/kavach/adapters/`)
 - [ocsf.py](src/kavach/adapters/ocsf.py): Multi-cloud & K8s OCSF `DetectionFinding` (`class_uid: 2004`) parser (Prowler JSON/JSONL).

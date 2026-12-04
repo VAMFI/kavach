@@ -64,6 +64,13 @@ class TestAuditWeb(unittest.TestCase):
         self.assertIn("HTTP-COOKIE-FLAGS", rules)
         self.assertIn("HTTP-CORS-CREDENTIAL-REFLECTION", rules)
 
+    def test_json_api_content_type_tailors_csp_and_permissions_policy(self) -> None:
+        hdrs = [("Content-Type", "application/json; charset=utf-8")]
+        findings = evaluate_http_headers("https://api.example.com/v1", hdrs)
+        by_rule = {f.rule_id: f for f in findings}
+        self.assertEqual(by_rule["HTTP-MISSING-PERMISSIONS-POLICY"].raw_severity, "info")
+        self.assertIn("default-src 'none'", by_rule["HTTP-MISSING-CSP"].remediation_hint)
+
 
 if __name__ == "__main__":
     unittest.main()

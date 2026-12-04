@@ -91,6 +91,16 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(prof_json.default_inbound_policy, "drop")
         self.assertEqual(prof_json.public_endpoints, ["https://api.example.com"])
 
+        tlnp = "\n".join(
+            [
+                "State  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess",
+                'LISTEN 0 4096 *:20241 *:* users:(("cloudflared",pid=9,fd=4))',
+                'LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:(("postgres",pid=2,fd=3))',
+            ]
+        )
+        tlnp_prof = parse_ss_output(tlnp, host="lxc-104")
+        self.assertEqual([(e.port, e.exposure_tier) for e in tlnp_prof.entries], [(20241, "public-internet"), (5432, "loopback-only")])
+
 
 if __name__ == "__main__":
     unittest.main()

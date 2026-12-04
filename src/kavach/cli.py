@@ -34,7 +34,7 @@ from kavach.redact import redact_obj
 from kavach.remediate import build_remediation_plan, format_remediation_markdown
 from kavach.runner import capture_local_exposure, detect_tools, plan_local_scans, run_local_scan
 from kavach.sarif_export import report_to_sarif
-from kavach.verify import find_finding_by_fingerprint, verify_finding_from_posture
+from kavach.verify import find_finding_by_fingerprint, verify_all_from_posture, verify_finding_from_posture
 from kavach.vex import load_vex_file
 
 
@@ -103,7 +103,11 @@ def _cmd_capture_exposure(args: argparse.Namespace) -> int:
 
 
 def _cmd_audit_host(args: argparse.Namespace) -> int:
-    findings, exposure, meta = collect_host_findings(host=args.host, include_udp=args.include_udp)
+    findings, exposure, meta = collect_host_findings(
+        host=args.host,
+        include_udp=args.include_udp,
+        include_guests=args.include_guests,
+    )
     report = correlate_findings(findings, exposure=exposure, host=exposure.host, metadata=meta)
     _emit_report_outputs(report, args)
     return 0
@@ -183,6 +187,37 @@ def _cmd_explain(args: argparse.Namespace) -> int:
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     posture = json.loads(Path(args.posture).read_text(encoding="utf-8"))
+    if args.all:
+        batch = verify_all_from_posture(
+            posture,
+            min_severity=args.min_severity,
+            target_override=args.target,
+            url_override=args.url,
+            allow_host_probes=True,
+        )
+        if args.json:
+            print(json.dumps(batch, indent=2))
+        else:
+            print(
+                f"Verified {batch['total']} finding(s) in {batch['elapsed_ms']} ms: "
+                f"RESOLVED={batch['resolved']}, STILL_OPEN={batch['still_open']}, "
+                f"UNVERIFIABLE={batch['unverifiable']} (coverage={batch['probe_coverage_pct']}%)"
+            )
+            for item in batch.get("results", []):
+                print(
+                    f"  [{item.get('status')}] {item.get('rule')} ({item.get('artifact', '')}) "
+                    f"[{item.get('elapsed_ms', 0)}ms]"
+                )
+        if batch["still_open"] > 0:
+            return 2
+        if batch["unverifiable"] > 0:
+            return 3
+        return 0
+
+    if not args.fingerprint:
+        print("ERROR: Provide `--fingerprint <fp>` or pass `--all`.", file=sys.stderr)
+        return 1
+
     result = verify_finding_from_posture(
         posture,
         args.fingerprint,
@@ -291,9 +326,34 @@ def _run_external_scanner_job(job: dict[str, Any]) -> tuple[list[Finding], dict[
     return parsed, {"tool": job["tool"], "returncode": proc.returncode, "findings": len(parsed)}
 
 
+def _merge_protect_targets(args: argparse.Namespace) -> dict[str, Any]:
+    cfg: dict[str, Any] = {}
+    if getattr(args, "targets", None):
+        raw = json.loads(Path(args.targets).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("--targets manifest must be a JSON object.")
+        cfg = raw
+    return {
+        "host": bool(args.host or cfg.get("host", False)),
+        "host_name": args.host_name or cfg.get("host_name"),
+        "include_udp": bool(args.include_udp or cfg.get("include_udp", False)),
+        "include_guests": bool(args.include_guests or cfg.get("include_guests", False)),
+        "repo": args.repo or cfg.get("repo"),
+        "urls": list(dict.fromkeys([*(cfg.get("urls") or []), *(args.url or [])])),
+        "sarif": list(dict.fromkeys([*(cfg.get("sarif") or []), *(args.sarif or [])])),
+        "ocsf": list(dict.fromkeys([*(cfg.get("ocsf") or []), *(args.ocsf or [])])),
+        "vex": list(dict.fromkeys([*(cfg.get("vex") or []), *(args.vex or [])])),
+        "lynis": list(dict.fromkeys([*(cfg.get("lynis") or []), *(args.lynis or [])])),
+        "testssl": list(dict.fromkeys([*(cfg.get("testssl") or []), *(args.testssl or [])])),
+        "policy": args.policy or cfg.get("policy"),
+        "edge_format": args.edge_format if args.edge_format != "auto" else str(cfg.get("edge_format") or "auto"),
+    }
+
+
 def _cmd_protect(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     _ensure_private_dir(out_dir)
+    cfg = _merge_protect_targets(args)
 
     findings: list[Finding] = []
     exposure: ExposureProfile | None = None
@@ -301,31 +361,38 @@ def _cmd_protect(args: argparse.Namespace) -> int:
     vex_statements: list[dict[str, Any]] = []
     web_edges: dict[str, str] = {}
 
-    for vp in args.vex or []:
+    for vp in cfg["vex"]:
         vex_statements.extend(load_vex_file(vp))
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         host_fut = (
-            pool.submit(collect_host_findings, args.host_name, args.include_udp)
-            if args.host
+            pool.submit(
+                collect_host_findings,
+                cfg["host_name"],
+                cfg["include_udp"],
+                cfg["include_guests"],
+            )
+            if cfg["host"]
             else None
         )
-        agent_fut = pool.submit(audit_agent_workspace, Path(args.repo)) if args.repo else None
+        agent_fut = pool.submit(audit_agent_workspace, Path(cfg["repo"])) if cfg["repo"] else None
 
         ext_futs = []
-        if args.repo:
+        if cfg["repo"]:
             ext_dir = out_dir / "external"
             _ensure_private_dir(ext_dir)
-            for job in plan_local_scans(Path(args.repo), ext_dir):
+            for job in plan_local_scans(Path(cfg["repo"]), ext_dir):
                 ext_futs.append(pool.submit(_run_external_scanner_job, job))
 
         web_futs = [
             pool.submit(audit_web_url, url, args.timeout)
-            for url in (args.url or [])
+            for url in cfg["urls"]
         ]
 
         if host_fut is not None:
             metadata["modes"].append("host")
+            if cfg["include_guests"]:
+                metadata["modes"].append("lxc-guests")
             h_findings, h_exp, h_meta = host_fut.result()
             findings.extend(h_findings)
             exposure = h_exp
@@ -359,20 +426,20 @@ def _cmd_protect(args: argparse.Namespace) -> int:
             else:
                 exposure.public_endpoints = sorted(set(exposure.public_endpoints) | set(w_exp.public_endpoints))
 
-    for sp in args.sarif or []:
+    for sp in cfg["sarif"]:
         findings.extend(parse_sarif_file(sp))
-    for op in args.ocsf or []:
+    for op in cfg["ocsf"]:
         if "cloud-k8s" not in metadata["modes"]:
             metadata["modes"].append("cloud-k8s")
         findings.extend(parse_ocsf_file(op))
-    for lp in args.lynis or []:
+    for lp in cfg["lynis"]:
         f_list, l_meta = parse_lynis_report(lp)
         findings.extend(f_list)
         metadata["lynis"] = l_meta
-    for tp in args.testssl or []:
+    for tp in cfg["testssl"]:
         findings.extend(parse_testssl_json(tp))
 
-    host_label = args.host_name or (exposure.host if exposure else "") or "workspace"
+    host_label = cfg["host_name"] or (exposure.host if exposure else "") or "workspace"
     infra_ctx: dict[str, Any] = {"web_edges": web_edges}
     if isinstance(metadata.get("host_audit"), dict) and isinstance(metadata["host_audit"].get("host_infra"), dict):
         infra_ctx["host_infra"] = metadata["host_audit"]["host_infra"]
@@ -418,13 +485,13 @@ def _cmd_protect(args: argparse.Namespace) -> int:
         patches = generate_fix_patches(
             report_dict,
             out_dir / "patches",
-            edge_format=args.edge_format,
+            edge_format=cfg["edge_format"],
         )
         summary["patches_emitted"] = patches
 
     exit_code = 0
-    if args.policy:
-        verdict = evaluate_policy(report_dict, load_policy_file(args.policy))
+    if cfg["policy"]:
+        verdict = evaluate_policy(report_dict, load_policy_file(cfg["policy"]))
         verdict_json = out_dir / "policy-verdict.json"
         verdict_md = out_dir / "policy-verdict.md"
         verdict_json.write_text(json.dumps(verdict, indent=2) + "\n", encoding="utf-8")
@@ -513,6 +580,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ahost = sub.add_parser("audit-host", help="Run zero-dep read-only Linux + conditional Proxmox VE host audit")
     p_ahost.add_argument("--host", help="Override host label")
     p_ahost.add_argument("--include-udp", action="store_true", help="Include UDP UNCONN sockets")
+    p_ahost.add_argument("--include-guests", action="store_true", help="Also run read-only checks inside running Proxmox LXC guests")
     _add_report_output_flags(p_ahost, include_plan=True)
     p_ahost.set_defaults(func=_cmd_audit_host)
 
@@ -523,7 +591,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aweb.set_defaults(func=_cmd_audit_web)
 
     p_aagent = sub.add_parser("audit-agent", help="Audit MCP JSON configs and AI skill/instruction markdown files")
-    p_aagent.add_argument("--target", default=".", help="Workspace directory to scan read-only")
+    p_aagent.add_argument("--target", "--path", dest="target", default=".", help="Workspace directory to scan read-only")
     _add_report_output_flags(p_aagent, include_plan=True)
     p_aagent.set_defaults(func=_cmd_audit_agent)
 
@@ -547,9 +615,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_explain.add_argument("--json", action="store_true", help="Emit JSON output")
     p_explain.set_defaults(func=_cmd_explain)
 
-    p_verify = sub.add_parser("verify", help="Surgical <1s read-only re-check for one finding fingerprint")
+    p_verify = sub.add_parser("verify", help="Surgical <1s read-only re-check for one finding or --all")
     p_verify.add_argument("--posture", required=True, help="Path to posture.json")
-    p_verify.add_argument("--fingerprint", required=True, help="Finding fingerprint (exact or unique prefix)")
+    p_verify.add_argument("--fingerprint", help="Finding fingerprint (exact or unique prefix)")
+    p_verify.add_argument("--all", action="store_true", help="Verify all findings meeting --min-severity in parallel")
+    p_verify.add_argument(
+        "--min-severity",
+        choices=["critical", "high", "medium", "low", "info"],
+        default="info",
+        help="Minimum severity when using --all",
+    )
     p_verify.add_argument("--target", help="Workspace override for agent_workspace probes")
     p_verify.add_argument("--url", help="URL override for web probes")
     p_verify.add_argument("--json", action="store_true", help="Emit JSON output")
@@ -578,9 +653,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pol.set_defaults(func=_cmd_policy_check)
 
     p_prot = sub.add_parser("protect", help="Unified orchestrator: audit host/repo/web + OCSF/SARIF/VEX + policy + patches")
+    p_prot.add_argument("--targets", help="Declarative JSON target manifest file")
     p_prot.add_argument("--host", action="store_true", help="Include read-only local host & Proxmox audit")
     p_prot.add_argument("--host-name", help="Override host label")
     p_prot.add_argument("--include-udp", action="store_true", help="Include UDP UNCONN sockets")
+    p_prot.add_argument("--include-guests", action="store_true", help="Include read-only checks inside running Proxmox LXC guests")
     p_prot.add_argument("--repo", help="Local repository/workspace path to audit (agent configs + installed OSS scanners)")
     p_prot.add_argument("--url", action="append", help="Authorized URL for passive TLS/HTTP header check (repeatable)")
     p_prot.add_argument("--timeout", type=float, default=10.0, help="HTTP/TLS timeout seconds")
@@ -617,7 +694,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.set_defaults(func=_cmd_diff)
 
     p_scan = sub.add_parser("scan", help="Run installed read-only local scanners and correlate results")
-    p_scan.add_argument("--target", default=".", help="Target local directory to scan read-only")
+    p_scan.add_argument("--target", "--path", dest="target", default=".", help="Target local directory to scan read-only")
     p_scan.add_argument("--out-dir", default=".kavach-out", help="Output directory for scan artifacts")
     p_scan.add_argument("--dry-run", action="store_true", help="Print planned read-only commands without running")
     p_scan.set_defaults(func=_cmd_scan)

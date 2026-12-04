@@ -145,9 +145,50 @@ def parse_nft_ruleset_json(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def parse_pve_cluster_fw(text: str) -> dict[str, Any]:
+    """Parse `/etc/pve/firewall/cluster.fw` options and rule count read-only."""
+    section = ""
+    enable = False
+    policy_in = ""
+    policy_out = ""
+    rules_count = 0
+
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().upper()
+            continue
+        if section == "OPTIONS" and ":" in line:
+            key, val = line.split(":", 1)
+            k = key.strip().lower()
+            v = val.strip().upper()
+            if k == "enable":
+                enable = v in ("1", "TRUE", "YES", "ON")
+            elif k == "policy_in":
+                policy_in = v
+            elif k == "policy_out":
+                policy_out = v
+        elif section == "RULES":
+            rules_count += 1
+
+    if not policy_in:
+        policy_in = "DROP" if enable else "ACCEPT"
+    if not policy_out:
+        policy_out = "ACCEPT"
+    return {
+        "enable": enable,
+        "policy_in": policy_in,
+        "policy_out": policy_out,
+        "rules_count": rules_count,
+    }
+
+
 def parse_firewall_context(
     nft_json: dict[str, Any] | None = None,
     pve_firewall_enabled: bool = False,
+    pve_firewall_policy_in: str = "DROP",
     iptables_input_policy: str = "",
     ip6tables_input_policy: str = "",
     ufw_active: bool = False,
@@ -158,10 +199,13 @@ def parse_firewall_context(
     ipv4_ok = bool(summary.get("ipv4_protected"))
     ipv6_ok = bool(summary.get("ipv6_protected"))
 
+    pve_pol = (pve_firewall_policy_in or "DROP").strip().upper()
     if pve_firewall_enabled:
         engines.add("pve-firewall")
-        ipv4_ok = True
-        ipv6_ok = True
+        summary["pve_firewall_policy_in"] = pve_pol
+        if pve_pol in ("DROP", "REJECT"):
+            ipv4_ok = True
+            ipv6_ok = True
 
     if ufw_active:
         engines.add("ufw")
@@ -190,7 +234,7 @@ def parse_ss_output(
     include_udp: bool = False,
     firewall_summary: dict[str, Any] | None = None,
 ) -> ExposureProfile:
-    """Parse `ss -tulnp` output into an ExposureProfile (TCP LISTEN by default)."""
+    """Parse `ss -tulnp` or `ss -tlnp` output into an ExposureProfile (TCP LISTEN by default)."""
     entries: list[ExposureEntry] = []
     allowed_states = ("LISTEN", "UNCONN") if include_udp else ("LISTEN",)
 
@@ -199,15 +243,23 @@ def parse_ss_output(
         if not line or line.startswith(("Netid", "State")):
             continue
         parts = line.split()
-        if len(parts) < 5:
+        if len(parts) < 4:
             continue
-        proto = parts[0].lower()
-        state = parts[1].upper()
+        # `ss -tlnp` omits the Netid column and starts directly with State (e.g. LISTEN/UNCONN).
+        if parts[0].upper() in ("LISTEN", "UNCONN", "ESTAB"):
+            proto = "tcp"
+            state = parts[0].upper()
+            local_addr = parts[3]
+        else:
+            if len(parts) < 5:
+                continue
+            proto = parts[0].lower()
+            state = parts[1].upper()
+            local_addr = parts[4]
         if state not in allowed_states:
             continue
         if not include_udp and proto.startswith("udp"):
             continue
-        local_addr = parts[4]
         bind_addr, port = _split_addr_port(local_addr)
         if port is None:
             continue

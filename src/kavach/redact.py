@@ -5,6 +5,72 @@ from __future__ import annotations
 import re
 from typing import Any
 
+_PLACEHOLDER_LITERALS = frozenset(
+    {
+        "bearer",
+        "basic",
+        "digest",
+        "oauth",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "apikey",
+        "api_key",
+        "changeme",
+        "replace_me",
+        "your_token_here",
+        "your_api_key",
+        "example",
+        "dummy",
+        "placeholder",
+        "redacted",
+        "none",
+        "null",
+        "true",
+        "false",
+        "undefined",
+    }
+)
+
+_PLACEHOLDER_ENV_RE = re.compile(
+    r"^(?:YOUR|REPLACE|CHANGEME|EXAMPLE|SAMPLE|DUMMY|PLACEHOLDER)_[A-Z0-9_]+$",
+    re.IGNORECASE,
+)
+
+
+def is_placeholder_secret(val: str) -> bool:
+    """Return True if `val` is an env reference, template placeholder, or doc keyword."""
+    cleaned = val.strip().strip("`'\"")
+    if not cleaned:
+        return True
+    if cleaned.startswith(("$", "<", "{{", "[[", "[REDACTED:")):
+        return True
+    if cleaned.endswith((">", "}}", "]]")) and ("<" in cleaned or "{{" in cleaned or "[[" in cleaned):
+        return True
+    low = cleaned.lower()
+    if low in _PLACEHOLDER_LITERALS:
+        return True
+    if _PLACEHOLDER_ENV_RE.match(cleaned):
+        return True
+    if len(set(low)) == 1 and low[0] in ("*", "x", ".", "-", "_"):
+        return True
+    return False
+
+
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(password|passwd|secret|api_key|apikey|access_token|auth_token|token|authorization)"
+    r"(\s*[:=]\s*['\"`]?)(?!\[REDACTED:)([^\s'\"`,;}{]{6,})(['\"`]?)"
+)
+
+
+def _redact_kv_match(match: re.Match[str]) -> str:
+    val = match.group(3)
+    if is_placeholder_secret(val):
+        return match.group(0)
+    return f"{match.group(1)}{match.group(2)}[REDACTED:secret]{match.group(4)}"
+
+
 _REDACTION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
@@ -33,15 +99,8 @@ _REDACTION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         "[REDACTED:password_hash]",
     ),
     (
-        re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]{16,}=*"),
+        re.compile(r"(?i)\b(bearer)\s+(?![<$[{\[])[A-Za-z0-9._~+/-]{16,}=*"),
         r"\1 [REDACTED:bearer_token]",
-    ),
-    (
-        re.compile(
-            r"(?i)\b(password|passwd|secret|api_key|apikey|access_token|auth_token|token|authorization)"
-            r"(\s*[:=]\s*['\"]?)([^\s'\",;}{]{6,})(['\"]?)"
-        ),
-        r"\1\2[REDACTED:secret]\4",
     ),
 )
 
@@ -53,6 +112,7 @@ def redact_text(text: str | None) -> str:
     result = str(text)
     for pattern, replacement in _REDACTION_RULES:
         result = pattern.sub(replacement, result)
+    result = _KV_SECRET_RE.sub(_redact_kv_match, result)
     return result
 
 

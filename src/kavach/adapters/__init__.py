@@ -4,6 +4,7 @@ from kavach.adapters.exposure import (
     parse_exposure_json,
     parse_firewall_context,
     parse_nft_ruleset_json,
+    parse_pve_cluster_fw,
     parse_ss_output,
 )
 from kavach.adapters.lynis import parse_lynis_report
@@ -17,6 +18,7 @@ __all__ = [
     "parse_lynis_report",
     "parse_nft_ruleset_json",
     "parse_ocsf_file",
+    "parse_pve_cluster_fw",
     "parse_sarif_file",
     "parse_ss_output",
     "parse_testssl_json",

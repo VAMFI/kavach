@@ -49,6 +49,17 @@ class TestRedaction(unittest.TestCase):
         self.assertIn("[REDACTED:secret]", scrubbed["env"])
         self.assertIn("[REDACTED:bearer_token]", scrubbed["headers"][0])
 
+    def test_preserves_doc_placeholders_and_env_refs(self) -> None:
+        samples = [
+            '-H "x-antigravity-csrf-token: $ANTIGRAVITY_CSRF_TOKEN"',
+            'Authenticate with `Authorization: <api-key>` or `Authorization: Bearer <api-key>`',
+            'export API_KEY="${MY_API_KEY}"',
+            'token: YOUR_TOKEN_HERE',
+            'password=********',
+        ]
+        for line in samples:
+            self.assertEqual(redact_text(line), line, f"Unexpected redaction for placeholder line: {line}")
+
 
 if __name__ == "__main__":
     unittest.main()

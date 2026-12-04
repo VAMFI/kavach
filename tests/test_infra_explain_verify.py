@@ -13,7 +13,7 @@ from kavach.correlate import correlate_findings
 from kavach.fixgen import generate_fix_patches
 from kavach.infra import detect_web_edge
 from kavach.models import Finding
-from kavach.verify import verify_finding_from_posture
+from kavach.verify import verify_all_from_posture, verify_finding_from_posture
 
 
 class _ToggleHeaderHandler(http.server.BaseHTTPRequestHandler):
@@ -114,6 +114,24 @@ class TestInfraExplainVerify(unittest.TestCase):
         }
         res = verify_finding_from_posture(fake_posture, "deadbeef1234", allow_host_probes=False)
         self.assertEqual(res["status"], "UNVERIFIABLE")
+
+    def test_verify_all_batch_and_native_probe_routing(self) -> None:
+        _ToggleHeaderHandler.emit_csp = False
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ToggleHeaderHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{port}/"
+            findings, exp, meta = audit_web_url(url, timeout=3.0)
+            posture = correlate_findings(findings, exposure=exp, metadata=meta).to_dict()
+            batch = verify_all_from_posture(posture, allow_host_probes=True)
+            self.assertEqual(batch["total"], len(posture["findings"]))
+            self.assertEqual(batch["unverifiable"], 0)
+            self.assertEqual(batch["probe_coverage_pct"], 100.0)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

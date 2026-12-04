@@ -135,6 +135,9 @@ def _adjust_severity(raw_severity: str, category: str, exposure_tier: str) -> st
             return "critical"
         return RANK_TO_SEVERITY[max(rank, SEVERITY_RANK["high"])]
 
+    if rank == 0:
+        return "info"
+
     if exposure_tier == "public-internet":
         rank = min(4, rank + 1)
     elif exposure_tier == "loopback-only" and rank >= SEVERITY_RANK["medium"]:

@@ -28,6 +28,9 @@ jobs:
       - name: Run agent token/latency benchmark
         run: PYTHONPATH=src python3 evals/benchmark.py
 
+      - name: Run agent self-test evaluation loop
+        run: PYTHONPATH=src python3 evals/agent_loop_eval.py
+
       - name: Smoke-test kavach protect (SARIF + OCSF + VEX + explain + manifest)
         run: |
           TMPD="$(mktemp -d)"

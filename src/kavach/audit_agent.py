@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from kavach.models import Finding
-from kavach.redact import redact_text
+from kavach.redact import is_placeholder_secret, redact_text
 
 _SKIP_DIRS = frozenset(
     {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "tests", ".pytest_cache"}
@@ -30,14 +30,7 @@ _SENSITIVE_ENV_KEY_RE = re.compile(r"(?i)(token|secret|api_?key|password|passwd|
 
 
 def _is_placeholder_value(val: str) -> bool:
-    stripped = val.strip()
-    if not stripped:
-        return True
-    if stripped.startswith(("${", "$", "<", "[REDACTED:")):
-        return True
-    if stripped.upper() in ("CHANGEME", "REPLACE_ME", "YOUR_TOKEN_HERE", "EXAMPLE"):
-        return True
-    return False
+    return is_placeholder_secret(val)
 
 
 def _has_pinned_version(pkg_arg: str) -> bool:

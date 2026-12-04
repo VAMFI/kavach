@@ -64,22 +64,25 @@ def generate_fix_patches(
     emitted: list[dict[str, str]] = []
 
     # 1. OpenSSH drop-in (`00-` first-match-wins precedence per sshd_config(5))
-    ssh_rules = {r for r in rule_ids if r.startswith("SSH-")}
+    ssh_rules = {r for r in rule_ids if r.startswith(("SSH-", "LXC-SSH-"))}
     if ssh_rules:
+        has_lxc_ssh = any(r.startswith("LXC-SSH-") for r in ssh_rules)
         ssh_lines = [
             "# Kavach drop-in OpenSSH hardening (uses 00- first-match-wins precedence).",
             "# Review carefully, keep active SSH session open, and test BEFORE reloading:",
             "#   sudo sshd -t",
             "#   sudo systemd-run --on-active=120s /bin/sh -c 'rm -f /etc/ssh/sshd_config.d/00-kavach-sshd.conf && systemctl reload ssh'",
-            "",
         ]
-        if "SSH-PERMIT-ROOT-LOGIN" in ssh_rules:
+        if has_lxc_ssh:
+            ssh_lines.append("# For Proxmox LXC guests: pct push <vmid> 00-kavach-sshd.conf /etc/ssh/sshd_config.d/00-kavach-sshd.conf && pct exec <vmid> -- sshd -t")
+        ssh_lines.append("")
+        if "SSH-PERMIT-ROOT-LOGIN" in ssh_rules or "LXC-SSH-PERMIT-ROOT-LOGIN" in ssh_rules:
             ssh_lines.append("PermitRootLogin prohibit-password")
-        if "SSH-PASSWORD-AUTH" in ssh_rules:
+        if "SSH-PASSWORD-AUTH" in ssh_rules or "LXC-SSH-PASSWORD-AUTH" in ssh_rules:
             ssh_lines.append("PasswordAuthentication no")
-        if "SSH-KBD-INTERACTIVE" in ssh_rules:
+        if "SSH-KBD-INTERACTIVE" in ssh_rules or "LXC-SSH-KBD-INTERACTIVE" in ssh_rules:
             ssh_lines.append("KbdInteractiveAuthentication no")
-        if "SSH-EMPTY-PASSWORDS" in ssh_rules:
+        if "SSH-EMPTY-PASSWORDS" in ssh_rules or "LXC-SSH-EMPTY-PASSWORDS" in ssh_rules:
             ssh_lines.append("PermitEmptyPasswords no")
         if "SSH-MAX-AUTH-TRIES" in ssh_rules:
             ssh_lines.append("MaxAuthTries 3")
@@ -94,7 +97,7 @@ def generate_fix_patches(
         emitted.append(
             {
                 "file": str(p),
-                "target": "/etc/ssh/sshd_config.d/00-kavach-sshd.conf",
+                "target": "/etc/ssh/sshd_config.d/00-kavach-sshd.conf" + (" (and LXC guests)" if has_lxc_ssh else ""),
                 "verify_cmd": "sshd -t && sshd -T | grep -E '^(permitrootlogin|passwordauthentication|maxauthtries) '",
             }
         )

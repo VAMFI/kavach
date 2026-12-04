@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import unittest
 
-from kavach.adapters.exposure import parse_nft_ruleset_json, parse_ss_output
+from kavach.adapters.exposure import parse_firewall_context, parse_nft_ruleset_json, parse_pve_cluster_fw, parse_ss_output
 from kavach.audit_host import (
     audit_apt_upgrades,
     audit_auditctl_rules,
+    audit_lxc_guest_snapshot,
     audit_pct_configs,
+    audit_pve_certs,
+    audit_pve_firewall_config,
+    audit_pve_users_and_tokens,
     audit_pveproxy_text,
     audit_sshd_text,
+    audit_sudoers_text,
     audit_sysctl_map,
+    scan_loose_secret_file_modes,
 )
 
 
@@ -158,6 +164,84 @@ class TestAuditHostAndExposure(unittest.TestCase):
         f_ok, cnt_ok = audit_auditctl_rules("-w /etc/passwd -p wa -k identity\n", 0, host="srv-01")
         self.assertEqual(f_ok, [])
         self.assertEqual(cnt_ok, 1)
+
+    def test_pve_firewall_users_certs_sudoers_and_lxc_fleet(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        fw_parsed = parse_pve_cluster_fw("[OPTIONS]\nenable: 1\npolicy_in: ACCEPT\n[RULES]\nIN ACCEPT -p tcp -dport 22\n")
+        self.assertTrue(fw_parsed["enable"])
+        self.assertEqual(fw_parsed["policy_in"], "ACCEPT")
+        self.assertEqual(fw_parsed["rules_count"], 1)
+
+        fw_sum = parse_firewall_context(nft_json={}, pve_firewall_enabled=True, pve_firewall_policy_in="ACCEPT")
+        self.assertFalse(fw_sum["ipv4_protected"])
+        pve_fw_f = audit_pve_firewall_config("[OPTIONS]\nenable: 1\npolicy_in: ACCEPT\n", firewall_summary=fw_sum)
+        self.assertEqual([f.rule_id for f in pve_fw_f], ["PVE-FIREWALL-OPEN-POLICY"])
+        self.assertEqual(pve_fw_f[0].raw_severity, "high")
+
+        id_f = audit_pve_users_and_tokens(
+            [{"userid": "root@pam", "enable": 1, "expire": 0}],
+            {"root@pam": []},
+            {"root@pam": [{"tokenid": "deploy", "privsep": 0, "expire": 0}]},
+        )
+        self.assertEqual(
+            {f.rule_id for f in id_f},
+            {"PVE-USER-NO-TFA", "PVE-TOKEN-PRIVSEP-DISABLED", "PVE-TOKEN-NO-EXPIRY"},
+        )
+
+        cert_f = audit_pve_certs(
+            [
+                {"filename": "pve-ssl.pem", "notafter": 1_000_500},
+                {"filename": "pve-root-ca.pem", "notafter": 2_000_000_000},
+            ],
+            now_ts=1_000_000,
+        )
+        self.assertEqual([f.rule_id for f in cert_f], ["PVE-CERT-EXPIRING"])
+        self.assertEqual(cert_f[0].raw_severity, "high")
+
+        nic_f = audit_pct_configs(
+            {
+                "105": "hostname: app\nunprivileged: 1\nnet0: name=eth0,bridge=vmbr1,ip=dhcp\n",
+                "131": "hostname: guarded\nunprivileged: 1\nnet0: name=eth0,bridge=vmbr1,firewall=1,ip=dhcp\n",
+            }
+        )
+        self.assertEqual([f.rule_id for f in nic_f], ["PVE-LXC-NO-FIREWALL"])
+
+        sudo_f = audit_sudoers_text("ops ALL=(ALL) NOPASSWD: ALL\n", "/etc/sudoers.d/ops")
+        self.assertEqual([f.rule_id for f in sudo_f], ["AUTH-SUDOERS-NOPASSWD-ALL"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ex = root / ".env.example"
+            ex.write_text("SAMPLE=1\n", encoding="utf-8")
+            ex.chmod(0o644)
+            real = root / ".env"
+            real.write_text("SAMPLE=1\n", encoding="utf-8")
+            real.chmod(0o640)
+            perm_f = scan_loose_secret_file_modes([root])
+            self.assertEqual(len(perm_f), 1)
+            self.assertEqual(perm_f[0].rule_id, "FILE-SECRET-PERMS")
+
+        guest_f = audit_lxc_guest_snapshot(
+            vmid="105",
+            hostname="api",
+            os_name="Debian 12",
+            sshd_t="passwordauthentication yes\npermitrootlogin without-password\n",
+            apt_sim="Inst openssl [3.0.1] (3.0.2 Debian-Security:12/bookworm-security [amd64])\n",
+            ss_out='State Recv-Q Send-Q Local Address:Port Peer Address:PortProcess\nLISTEN 0 128 *:20241 *:* users:(("cloudflared",pid=9,fd=4))\nLISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("node",pid=10,fd=5))\n',
+            loose_perms_lines=["644 /opt/app/.env.example", "644 /opt/app/key.pem"],
+            has_nic_firewall=False,
+        )
+        self.assertEqual(
+            {f.rule_id for f in guest_f},
+            {
+                "LXC-SSH-PASSWORD-AUTH",
+                "LXC-PATCH-PENDING-SECURITY",
+                "LXC-WILDCARD-LISTENER",
+                "LXC-FILE-SECRET-PERMS",
+            },
+        )
 
 
 if __name__ == "__main__":

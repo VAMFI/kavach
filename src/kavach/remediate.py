@@ -45,12 +45,23 @@ def _safety_controls(safety_gate: str, rule_id: str, artifact: str) -> dict[str,
 
     if safety_gate == "human-approval-lockout-safe":
         syntax = "Verify configuration syntax before reload."
+        backup = "cp -a <target-config> <target-config>.bak-$(date +%Y%m%d%H%M%S)"
         rollback = (
             "Keep active SSH/management session open; arm auto-rollback timer "
             "(e.g. `systemd-run --on-active=120s ...`) and verify a SECOND fresh login before disarming."
         )
-        if "SSH" in upper_rule or "sshd" in art_low:
+        if "LXC-SSH" in upper_rule:
+            syntax = "pct exec <vmid> -- sshd -t"
+            rollback = "Keep Proxmox host shell (`pct enter <vmid>`) open for out-of-band console recovery."
+        elif "SSH" in upper_rule or "sshd" in art_low:
             syntax = "sshd -t && sshd -T | grep -E '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication)'"
+        elif "LXC-PATCH" in upper_rule:
+            backup = "vzdump <vmid> --compress zstd --mode snapshot"
+            syntax = "pct exec <vmid> -- apt-get -s upgrade"
+            rollback = "Restore container snapshot if service health check fails."
+        elif "PVE-USER-NO-TFA" in upper_rule or "PVE-TOKEN" in upper_rule:
+            syntax = "pveum user tfa list root@pam --output-format json"
+            rollback = "Save printed recovery keys offline and verify a second browser login before closing active UI session."
         elif "FIRE" in upper_rule or "nft" in art_low or "ip6tables" in art_low:
             syntax = "nft -c -f /etc/nftables.conf  # or: pve-firewall compile"
         elif "PVE" in upper_rule:
@@ -59,7 +70,7 @@ def _safety_controls(safety_gate: str, rule_id: str, artifact: str) -> dict[str,
             syntax = "nginx -t  # or: caddy validate / haproxy -c -f"
         return {
             "requires_human_approval": True,
-            "backup_cmd": "cp -a <target-config> <target-config>.bak-$(date +%Y%m%d%H%M%S)",
+            "backup_cmd": backup,
             "syntax_check": syntax,
             "rollback_guard": rollback,
         }

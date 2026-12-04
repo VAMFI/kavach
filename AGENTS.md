@@ -1,4 +1,4 @@
-# AGENTS.md — Agent Execution Contract for Kavach (`v0.4.0`)
+# AGENTS.md — Agent Execution Contract for Kavach (`v0.5.0`)
 
 This file defines the canonical, harness-agnostic workflow for AI coding and operations agents (`Antigravity`, `Claude Code`, `Codex CLI`, `Cursor`, `Gemini CLI`) using `kavach`.
 
@@ -17,9 +17,9 @@ This file defines the canonical, harness-agnostic workflow for AI coding and ope
 ## 2. Progressive Disclosure Workflow (Save ~90% Context Tokens)
 
 1. **Verify tool integrity:** Run `./bin/kavach mcp --print-manifest` to confirm SHA-256 tool schema hashes before trusting long-lived registrations.
-2. **Level 1 — Summary:** Run `./bin/kavach protect ...` (or MCP `kavach_correlate` with default `detail="summary"`) to get score, `detected_infra`, counts, and top blockers (~500 tokens).
-3. **Level 2 — Filtered List:** Call `kavach_list_findings` (`min_severity`, `category`, `exposure_tier`, `limit`, `offset`) to target high-leverage items.
-4. **Level 3 — Research & Fix Contract:** Run `./bin/kavach explain --posture <posture.json> --fingerprint <fp>` (or MCP `kavach_explain`) to inspect `detected_infra`, `observed`, `expected`, `standards_refs`, and `research_query`, then load the mapped `/skill-foundry` skill:
+2. **Level 1 — Summary:** Run `./bin/kavach protect ...` (or MCP `kavach_correlate` / `kavach_audit_web` / `kavach_audit_agent` / `kavach_audit_host` with default `detail="summary"`) to get score, `posture_id`, `detected_infra`, counts, and top blockers (~500 tokens).
+3. **Level 2 — Filtered List:** Call `kavach_list_findings` (`posture_id` or `posture_path`, `min_severity`, `category`, `exposure_tier`, `limit`, `offset`) to target high-leverage items.
+4. **Level 3 — Research & Fix Contract:** Run `./bin/kavach explain --posture <posture.json> --fingerprint <fp>` (or MCP `kavach_explain` with `posture_id`) to inspect `detected_infra`, `observed`, `expected`, `standards_refs`, and `research_query`, then load the mapped `/skill-foundry` skill:
    - `host-hardening` / `exposure` -> `linux-server-security-audit`
    - `vuln-sbom` / `iac` -> `backend-vuln-sbom-scan`
    - `sast` / `secret` -> `backend-sast-secrets-audit`
@@ -28,17 +28,18 @@ This file defines the canonical, harness-agnostic workflow for AI coding and ope
    - `agent-mcp` -> `agent-mcp-security-audit`
    - `cloud-k8s` -> `cloud-k8s-ocsf-posture`
    - Policy gates / SARIF waivers / drift -> `policy-as-code-sarif-gates`
-5. **Surgical Verify & Policy Gate:** After human-approved remediation, run `./bin/kavach verify --posture <posture.json> --fingerprint <fp>` (or MCP `kavach_verify`), then confirm `policy-check` and `diff --fail-on high`.
+5. **Surgical Verify & Policy Gate:** After human-approved remediation, run `./bin/kavach verify --posture <posture.json> --all` (or `--fingerprint <fp>` / MCP `kavach_verify_batch`), then confirm `policy-check` and `diff --fail-on high`.
 
 ## 3. MCP Server Security Model
 
-- Default (`./bin/kavach mcp`): exposes **10 offline/workspace/web-read-only tools** (`kavach_doctor`, `kavach_correlate`, `kavach_list_findings`, `kavach_explain`, `kavach_verify`, `kavach_diff_baseline`, `kavach_skill_map`, `kavach_remediate_plan`, `kavach_audit_agent`, `kavach_policy_check`).
-- Opt-in live host inspection (`./bin/kavach mcp --allow-live-host-audit`): adds `kavach_audit_host` and enables host probes inside `kavach_verify` (`11` tools total).
+- Default (`./bin/kavach mcp`): exposes **12 offline/workspace/passive-web-read-only tools** (`kavach_doctor`, `kavach_correlate`, `kavach_list_findings`, `kavach_explain`, `kavach_verify`, `kavach_verify_batch`, `kavach_diff_baseline`, `kavach_skill_map`, `kavach_remediate_plan`, `kavach_audit_agent`, `kavach_audit_web`, `kavach_policy_check`). Analysis tools return a bounded in-memory `posture_id` (`"latest"`) so downstream calls need zero temp files.
+- Opt-in live host & LXC guest inspection (`./bin/kavach mcp --allow-live-host-audit`): adds `kavach_audit_host` (with optional `include_guests: true`) and enables host/LXC probes inside `kavach_verify` / `kavach_verify_batch` (`13` tools total).
 
 ## 4. Development & Verification Gate
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 PYTHONPATH=src python3 evals/benchmark.py
+PYTHONPATH=src python3 evals/agent_loop_eval.py
 ```
 Never store literal secret patterns, RFC 1918 private LAN IPs, or local machine paths inside tracked files or test fixtures.
