@@ -2,6 +2,11 @@
 
 All notable changes to `kavach` are documented in this file.
 
+## [0.5.1] — 2026-12-05
+
+### Fixed
+- **Proxmox VE 9.x `PVE-USER-NO-TFA` False Positive (`src/kavach/audit_host.py`, `src/kavach/verify.py`):** Switched Proxmox TFA collection from `pveum user tfa list <uid> --output-format json` (rejected on Proxmox VE 9.x with `Unknown option: output-format`) to `pvesh get /access/tfa --output-format json` with plain-text `pveum user tfa list <uid>` fallback, ignoring disabled and `recovery`-only entries so real `totp`/`webauthn`/`yubico`/`u2f` factors are accurately recognized across both `audit-host` and `verify`.
+
 ## [0.5.0] — 2026-12-04
 
 ### Added

@@ -17,6 +17,7 @@ from kavach.audit_host import (
     audit_sshd_text,
     audit_sudoers_text,
     audit_sysctl_map,
+    parse_pve_tfa_list,
     scan_loose_secret_file_modes,
 )
 
@@ -241,6 +242,37 @@ class TestAuditHostAndExposure(unittest.TestCase):
                 "LXC-WILDCARD-LISTENER",
                 "LXC-FILE-SECRET-PERMS",
             },
+        )
+
+    def test_pve_tfa_parser_pvesh_json_and_pveum_text_fallback(self) -> None:
+        users = [{"userid": "root@pam", "enable": 1, "expire": 0}]
+        pvesh_ok = (
+            '[{"entries":[{"created":1700000001,"id":"recovery","type":"recovery"},'
+            '{"created":1700000000,"description":"phone","id":"11111111-2222-3333-4444-555555555555","type":"totp"}],'
+            '"userid":"root@pam"}]'
+        )
+        self.assertEqual(audit_pve_users_and_tokens(users, parse_pve_tfa_list(pvesh_json=pvesh_ok), {}), [])
+
+        pvesh_recovery_only = '[{"entries":[{"id":"recovery","type":"recovery"}],"userid":"root@pam"}]'
+        self.assertEqual(
+            [f.rule_id for f in audit_pve_users_and_tokens(users, parse_pve_tfa_list(pvesh_json=pvesh_recovery_only), {})],
+            ["PVE-USER-NO-TFA"],
+        )
+
+        pvesh_disabled_totp = '[{"entries":[{"id":"t1","type":"totp","enable":false}],"userid":"root@pam"}]'
+        self.assertEqual(
+            [f.rule_id for f in audit_pve_users_and_tokens(users, parse_pve_tfa_list(pvesh_json=pvesh_disabled_totp), {})],
+            ["PVE-USER-NO-TFA"],
+        )
+
+        pveum_txt = "recovery: recovery\n    \n\ntotp:     11111111-2222-3333-4444-555555555555\n    phone\n"
+        self.assertEqual(
+            audit_pve_users_and_tokens(users, parse_pve_tfa_list(pveum_text=pveum_txt, userid="root@pam"), {}),
+            [],
+        )
+        self.assertEqual(
+            [f.rule_id for f in audit_pve_users_and_tokens(users, parse_pve_tfa_list(pveum_text="", userid="root@pam"), {})],
+            ["PVE-USER-NO-TFA"],
         )
 
 

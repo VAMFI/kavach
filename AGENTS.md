@@ -1,4 +1,4 @@
-# AGENTS.md — Agent Execution Contract for Kavach (`v0.5.0`)
+# AGENTS.md — Agent Execution Contract for Kavach (`v0.5.1`)
 
 This file defines the canonical, harness-agnostic workflow for AI coding and operations agents (`Antigravity`, `Claude Code`, `Codex CLI`, `Cursor`, `Gemini CLI`) using `kavach`.
 

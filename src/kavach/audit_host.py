@@ -30,6 +30,8 @@ _NIC_LINE_RE = re.compile(r"^(net\d+):\s*(.+)$", re.IGNORECASE)
 _SUDOERS_NOPASSWD_ALL_RE = re.compile(r"\bNOPASSWD\s*:\s*.*\bALL\b")
 _ALWAYS_FLAG_WILDCARD_PORTS = frozenset({2019, 3306, 5432, 6379, 9090, 9100, 9200, 11434, 20241, 27017})
 _EXPECTED_SERVICE_PORTS = frozenset({22, 53, 80, 443})
+_ACTIVE_TFA_TYPES = frozenset({"totp", "webauthn", "yubico", "u2f"})
+_PVEUM_TFA_LINE_RE = re.compile(r"^(totp|webauthn|yubico|u2f|recovery)\s*:\s*(\S+)", re.IGNORECASE)
 
 _SYSCTL_CHECKS: tuple[tuple[str, str, int, str, str], ...] = (
     ("net.ipv4.tcp_syncookies", "eq", 1, "medium", "Enable SYN cookies (`net.ipv4.tcp_syncookies = 1`)."),
@@ -364,6 +366,90 @@ def audit_pve_firewall_config(
     ]
 
 
+def _has_active_tfa(entries: list[Any]) -> bool:
+    """Return True if at least one enabled active 2FA factor (excluding recovery-only) exists."""
+    for item in entries:
+        if isinstance(item, dict):
+            if item.get("enable") in (False, 0, "0"):
+                continue
+            kind = str(item.get("type") or "").strip().lower()
+            if not kind or kind in _ACTIVE_TFA_TYPES:
+                return True
+        elif item and str(item).strip().lower() != "recovery":
+            return True
+    return False
+
+
+def parse_pve_tfa_list(
+    pvesh_json: str = "",
+    pveum_text: str = "",
+    userid: str = "",
+) -> dict[str, list[dict[str, Any]]]:
+    """Parse Proxmox TFA factors from `pvesh get /access/tfa --output-format json` or `pveum user tfa list`."""
+    result: dict[str, list[dict[str, Any]]] = {}
+    if pvesh_json.strip():
+        try:
+            parsed = json.loads(pvesh_json)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            for item in parsed:
+                if not isinstance(item, dict):
+                    continue
+                if "entries" in item or "userid" in item:
+                    uid = str(item.get("userid") or userid).strip()
+                    if not uid:
+                        continue
+                    bucket = result.setdefault(uid, [])
+                    for entry in item.get("entries") or []:
+                        if isinstance(entry, dict) and entry.get("enable") not in (False, 0, "0"):
+                            bucket.append(entry)
+                elif userid and item.get("enable") not in (False, 0, "0"):
+                    result.setdefault(userid, []).append(item)
+
+    if pveum_text.strip() and userid:
+        bucket = result.setdefault(userid, [])
+        for raw_line in pveum_text.splitlines():
+            if not raw_line.strip() or raw_line.startswith((" ", "\t")):
+                continue
+            match = _PVEUM_TFA_LINE_RE.match(raw_line.strip())
+            if match:
+                bucket.append({"type": match.group(1).lower(), "id": match.group(2).strip()})
+    return result
+
+
+def collect_pve_tfa_map(
+    users: list[dict[str, Any]],
+    *,
+    pvesh_bin: str | None = None,
+    pveum_bin: str | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Collect Proxmox user TFA entries via `pvesh` JSON first, falling back to plain-text `pveum`."""
+    if pvesh_bin:
+        rc, out = _run_cmd([pvesh_bin, "get", "/access/tfa", "--output-format", "json"], timeout=8)
+        if rc == 0 and out.strip():
+            try:
+                parsed = json.loads(out)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, list):
+                return parse_pve_tfa_list(pvesh_json=out)
+
+    tfa_map: dict[str, list[dict[str, Any]]] = {}
+    if not pveum_bin:
+        return tfa_map
+    for user in users:
+        if not isinstance(user, dict):
+            continue
+        uid = str(user.get("userid") or "").strip()
+        if not uid:
+            continue
+        trc, tout = _run_cmd([pveum_bin, "user", "tfa", "list", uid], timeout=5)
+        if trc == 0 and tout.strip():
+            tfa_map.update(parse_pve_tfa_list(pveum_text=tout, userid=uid))
+    return tfa_map
+
+
 def audit_pve_users_and_tokens(
     users: list[dict[str, Any]],
     tfa_map: dict[str, list[Any]],
@@ -385,7 +471,7 @@ def audit_pve_users_and_tokens(
         exp = user.get("expire") or 0
         if isinstance(exp, (int, float)) and exp > 0 and exp < now:
             continue
-        if uid.endswith(("@pam", "@pve")) and not (tfa_map.get(uid) or []):
+        if uid.endswith(("@pam", "@pve")) and not _has_active_tfa(tfa_map.get(uid) or []):
             findings.append(
                 Finding(
                     tool="kavach-proxmox",
@@ -1127,7 +1213,7 @@ def collect_host_findings(
                 except json.JSONDecodeError:
                     users = []
                 if isinstance(users, list):
-                    tfa_map: dict[str, list[Any]] = {}
+                    tfa_map = collect_pve_tfa_map(users, pvesh_bin=_which_sbin("pvesh"), pveum_bin=pveum_bin)
                     tokens_map: dict[str, list[dict[str, Any]]] = {}
                     for u in users:
                         if not isinstance(u, dict):
@@ -1135,13 +1221,6 @@ def collect_host_findings(
                         uid = str(u.get("userid") or "").strip()
                         if not uid:
                             continue
-                        trc, tout = _run_cmd([pveum_bin, "user", "tfa", "list", uid, "--output-format", "json"], timeout=5)
-                        if trc == 0 and tout.strip():
-                            try:
-                                parsed_tfa = json.loads(tout)
-                                tfa_map[uid] = parsed_tfa if isinstance(parsed_tfa, list) else []
-                            except json.JSONDecodeError:
-                                tfa_map[uid] = []
                         krc, kout = _run_cmd([pveum_bin, "user", "token", "list", uid, "--output-format", "json"], timeout=5)
                         if krc == 0 and kout.strip():
                             try:

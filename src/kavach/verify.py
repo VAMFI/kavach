@@ -29,6 +29,7 @@ from kavach.audit_host import (
     audit_sshd_text,
     audit_sudoers_text,
     audit_sysctl_map,
+    collect_pve_tfa_map,
 )
 from kavach.audit_web import audit_web_url
 from kavach.models import SEVERITY_RANK, normalize_severity
@@ -224,14 +225,12 @@ def _probe_host_rule(probe: str, rule_id: str, finding: dict[str, Any], vt: dict
         if proc.returncode != 0 or not proc.stdout.strip():
             return "UNVERIFIABLE", "`pveum user list` failed."
         users = json.loads(proc.stdout)
-        tfa_map: dict[str, list[Any]] = {}
+        tfa_map = collect_pve_tfa_map(users, pvesh_bin=_which("pvesh"), pveum_bin=pveum)
         tok_map: dict[str, list[dict[str, Any]]] = {}
         for u in users:
             uid = str(u.get("userid") or "")
             if not uid:
                 continue
-            tp = subprocess.run([pveum, "user", "tfa", "list", uid, "--output-format", "json"], capture_output=True, text=True, timeout=5, check=False)
-            tfa_map[uid] = json.loads(tp.stdout) if (tp.returncode == 0 and tp.stdout.strip()) else []
             kp = subprocess.run([pveum, "user", "token", "list", uid, "--output-format", "json"], capture_output=True, text=True, timeout=5, check=False)
             tok_map[uid] = json.loads(kp.stdout) if (kp.returncode == 0 and kp.stdout.strip()) else []
         all_pve = audit_pve_users_and_tokens(users, tfa_map, tok_map)
